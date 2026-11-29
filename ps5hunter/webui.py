@@ -1336,7 +1336,10 @@ class App:
         if not url:
             return {"ok": False, "error": "這個 release 沒有可套用的 zip 更新檔"}
 
-        stage_dir = Path(tempfile.mkdtemp(prefix="lph_upd_"))
+        app_dir = Path(sys.executable).resolve().parent
+        stage_dir = app_dir / "_update_stage"
+        shutil.rmtree(stage_dir, ignore_errors=True)
+        stage_dir.mkdir(parents=True, exist_ok=True)
         zip_path = stage_dir / "update.zip"
         try:
             self.log(f"開始下載並驗證更新檔（v{self.update.get('latest') or '?'}）…")
@@ -1355,7 +1358,6 @@ class App:
             if self.monitor:
                 self.monitor.join(timeout=5)
 
-        app_dir = Path(sys.executable).resolve().parent
         script_path = stage_dir / "apply_update.ps1"
         script_text = build_apply_update_script(
             app_dir=app_dir,
@@ -1363,17 +1365,27 @@ class App:
             stage_dir=stage_dir,
             pid=os.getpid(),
             desktop_dir=_desktop_dir(),
+            host_pid=_HOST_PID or None,
         )
         script_path.write_text(script_text, encoding="utf-8-sig")
 
+        # 不可同時傳 DETACHED_PROCESS 與 CREATE_NO_WINDOW（Windows CreateProcess 互斥旗標）
         flags = (
-            getattr(subprocess, "DETACHED_PROCESS", 0)
-            | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+            getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
             | getattr(subprocess, "CREATE_NO_WINDOW", 0)
         )
+        ps_exe = os.path.join(
+            os.environ.get("SystemRoot", r"C:\Windows"),
+            "System32",
+            "WindowsPowerShell",
+            "v1.0",
+            "powershell.exe",
+        )
+        if not os.path.isfile(ps_exe):
+            ps_exe = "powershell.exe"
         subprocess.Popen(
             [
-                "powershell.exe",
+                ps_exe,
                 "-NoProfile",
                 "-ExecutionPolicy",
                 "Bypass",
@@ -1382,7 +1394,10 @@ class App:
                 "-File",
                 str(script_path),
             ],
-            cwd=str(stage_dir),
+            cwd=str(app_dir),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
             close_fds=True,
             creationflags=flags,
         )
@@ -2296,8 +2311,12 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"ok": False, "error": str(exc)}, 400)
 
 
+_HOST_PID: int = 0
+
+
 def _open_window(url: str) -> None:
     """用內建的 WebView2 原生視窗開啟 UI；失敗才退回預設瀏覽器。"""
+    global _HOST_PID
     if os.environ.get("PS5_UI_NO_BROWSER"):
         return
     bundle = Path(getattr(sys, "_MEIPASS", ROOT))
@@ -2305,7 +2324,7 @@ def _open_window(url: str) -> None:
     host = host_dir / "LowPriceHunterHost.exe"
     if host.is_file():
         try:
-            subprocess.Popen(
+            proc = subprocess.Popen(
                 [
                     str(host),
                     url,
@@ -2317,6 +2336,7 @@ def _open_window(url: str) -> None:
                 close_fds=True,
                 creationflags=getattr(subprocess, "DETACHED_PROCESS", 0),
             )
+            _HOST_PID = int(proc.pid or 0)
             return
         except Exception:
             pass
@@ -2327,6 +2347,12 @@ def _open_window(url: str) -> None:
 
 
 def main(port: int = 8765):
+    if getattr(sys, "frozen", False):
+        app_dir = Path(sys.executable).resolve().parent
+        for leftover in ("_update_stage", "_update_backup"):
+            p = app_dir / leftover
+            if p.exists():
+                shutil.rmtree(p, ignore_errors=True)
     url = f"http://127.0.0.1:{port}/"
     try:
         server = ThreadingHTTPServer(("127.0.0.1", port), Handler)

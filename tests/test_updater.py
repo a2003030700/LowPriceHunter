@@ -118,16 +118,24 @@ class AutoApplyUpdateTest(unittest.TestCase):
     def test_build_apply_script_preserves_data_and_cleans_stage(self):
         script = build_apply_update_script(
             Path(r"C:\Apps\LowPriceHunter"),
-            Path(r"C:\Temp\lph\extracted"),
-            Path(r"C:\Temp\lph"),
+            Path(r"C:\Apps\LowPriceHunter\_update_stage\extracted"),
+            Path(r"C:\Apps\LowPriceHunter\_update_stage"),
             pid=1234,
             desktop_dir=Path(r"C:\Users\me\Desktop"),
+            host_pid=5678,
         )
         self.assertIn("LowPriceHunter.exe", script)
         self.assertIn("LowPriceHunterHost", script)
-        self.assertIn("Remove-Item -Path $StageDir -Recurse -Force", script)
+        self.assertIn("$HostPid  = 5678", script)
+        self.assertIn("taskkill.exe /F /T /PID $HostPid", script)
+        self.assertIn("msedgewebview2.exe", script)
+        self.assertIn("Invoke-Retry", script)
+        self.assertIn("Move-Or-Robocopy", script)
+        self.assertIn("update_apply.log", script)
+        self.assertIn("Remove-Item -LiteralPath $StageDir -Recurse -Force", script)
         self.assertIn("Start-Process -FilePath", script)
         self.assertNotIn("Remove-Item (Join-Path $AppDir 'data')", script)
+        self.assertNotIn("Remove-Item -LiteralPath (Join-Path $AppDir 'data')", script)
 
 
 if __name__ == "__main__":

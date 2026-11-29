@@ -1837,16 +1837,24 @@ el('btn-um-apply').onclick = async ()=>{
   el('btn-um-apply').disabled = true;
   el('btn-um-download').disabled = true;
   el('btn-um-later').disabled = true;
-  el('um-status').innerHTML = '<span class="warn">正在下載並驗證更新檔，請勿關閉電腦…</span>';
-  const r = await api('/api/update/apply', {});
-  if (r.ok) {
-    el('um-status').innerHTML = '<span class="ok">更新準備完成！程式即將自動關閉並於幾秒內重新啟動新版…</span>';
-  } else {
+  el('um-status').innerHTML = '<span class="warn">正在下載並驗證更新檔（約 55 MB，請稍候 20–60 秒）…</span>';
+  try {
+    const r = await api('/api/update/apply', {});
+    if (r.ok) {
+      el('um-status').innerHTML = '<span class="ok">更新準備完成！程式將於幾秒內自動關閉並重新啟動新版（若超過 15 秒未重開請手動開啟）。</span>';
+    } else {
+      updateApplying = false;
+      el('btn-um-apply').disabled = false;
+      el('btn-um-download').disabled = false;
+      el('btn-um-later').disabled = false;
+      el('um-status').innerHTML = '<span class="bad">' + esc(r.error || '自動更新失敗') + '</span>';
+    }
+  } catch (err) {
     updateApplying = false;
     el('btn-um-apply').disabled = false;
     el('btn-um-download').disabled = false;
     el('btn-um-later').disabled = false;
-    el('um-status').innerHTML = '<span class="bad">' + esc(r.error || '自動更新失敗') + '</span>';
+    el('um-status').innerHTML = '<span class="bad">更新連線中斷或逾時：' + esc(err && err.message ? err.message : String(err)) + '</span>';
   }
 };
 
@@ -1909,13 +1917,18 @@ el('btn-update-apply').onclick = async ()=>{
   if (!confirm('將自動下載新版本、關閉並覆蓋舊版程式、清除暫存檔後重新啟動（data 內的登入與設定會完整保留）。確定立即更新嗎？')) return;
   const btn = el('btn-update-apply');
   btn.disabled = true;
-  el('update-status').innerHTML = '<span class="warn">正在下載並驗證更新檔，請勿關閉電腦…</span>';
-  const r = await api('/api/update/apply', {});
-  if (r.ok) {
-    el('update-status').innerHTML = '<span class="ok">更新準備完成！程式即將自動關閉並於幾秒內重新啟動新版…</span>';
-  } else {
+  el('update-status').innerHTML = '<span class="warn">正在下載並驗證更新檔（約 55 MB，請稍候 20–60 秒）…</span>';
+  try {
+    const r = await api('/api/update/apply', {});
+    if (r.ok) {
+      el('update-status').innerHTML = '<span class="ok">更新準備完成！程式將於幾秒內自動關閉並重新啟動新版（若超過 15 秒未重開請手動開啟）。</span>';
+    } else {
+      btn.disabled = false;
+      el('update-status').innerHTML = '<span class="bad">' + esc(r.error || '自動更新失敗') + '</span>';
+    }
+  } catch (err) {
     btn.disabled = false;
-    el('update-status').innerHTML = '<span class="bad">' + esc(r.error || '自動更新失敗') + '</span>';
+    el('update-status').innerHTML = '<span class="bad">更新連線中斷或逾時：' + esc(err && err.message ? err.message : String(err)) + '</span>';
   }
 };
 
