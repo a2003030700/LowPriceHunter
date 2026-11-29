@@ -364,6 +364,7 @@
     <span class="chip" id="chip-mon"><span class="dot"></span>監控：停止</span>
     <span class="chip" id="chip-bot"><span class="dot"></span>機器人信箱：檢查中</span>
     <span class="chip" id="chip-quiet" hidden><span class="dot"></span>勿擾模式</span>
+    <span class="chip" id="chip-cooldown" hidden><span class="dot"></span>風控冷卻中</span>
   </div>
 
   <!-- Cover -->
@@ -614,9 +615,9 @@
     <div class="step"><div class="step-left"><div class="num">5</div><h2>掃描週期、勿擾排程、異常警報與遠端控制</h2></div></div>
     <div class="row">
       <div>
-        <label>每幾分鐘掃描一次（建議 1–2 分鐘）</label>
-        <input id="interval" type="number" min="1" value="2">
-        <p class="hint">常駐瀏覽器複用＋從開掃起算週期＋隨機防風控抖動，命中立即推播。</p>
+        <label>每幾分鐘掃描一次（建議 3–5 分鐘）</label>
+        <input id="interval" type="number" min="1" value="3">
+        <p class="hint">常駐瀏覽器複用＋隨機防風控抖動；社團數超過 8 個建議設 3–5 分鐘，且勿兩台電腦同帳號同時監控。</p>
       </div>
       <div>
         <label>每次最多拉幾篇（建議 15–30）</label>
@@ -624,6 +625,27 @@
         <p class="hint">追到已看過的貼文立即早停換下一個社團，大幅縮短掃描延遲。</p>
       </div>
     </div>
+
+    <hr class="sep">
+    <h3>🛡️ 防 Facebook 風控保護（自動熔斷與擬人化停頓）</h3>
+    <div class="row">
+      <div>
+        <label>切換社團最小停頓（秒）</label>
+        <input id="group-delay-min" type="number" min="0" max="60" value="4">
+      </div>
+      <div>
+        <label>切換社團最大停頓（秒）</label>
+        <input id="group-delay-max" type="number" min="0" max="120" value="9">
+      </div>
+      <div>
+        <label>觸發封鎖自動冷卻（分鐘）</label>
+        <input id="rate-limit-cooldown" type="number" min="15" max="360" value="60">
+      </div>
+    </div>
+    <div class="inline" style="margin-top:6px;">
+      <label><input type="checkbox" id="shuffle-groups" checked> 每輪隨機打亂社團掃描順序（降低固定節奏特徵）</label>
+    </div>
+    <p class="hint">一旦偵測到「你暫時遭到封鎖／過度使用」，將立刻中止本輪並關閉瀏覽器進入自動冷卻（連續觸發會指數延長至最高 6 小時）並推播通知；已被管理員暫停的社團會自動靜默 24 小時不再重複開啟。</p>
 
     <div class="row">
       <div>
@@ -1002,6 +1024,16 @@ function renderChips(st){
       qChip.hidden = true;
     }
   }
+  const cdChip = el('chip-cooldown');
+  if (cdChip) {
+    if (stats.cooldown_active) {
+      cdChip.hidden = false;
+      cdChip.className = 'chip warn';
+      cdChip.innerHTML = '<span class="dot"></span>🧊 風控冷卻中（預計 ' + esc(stats.cooldown_until || '') + ' 恢復，剩 ' + esc(stats.cooldown_remaining_min ?? 0) + ' 分）';
+    } else {
+      cdChip.hidden = true;
+    }
+  }
   if (el('kpi-cycles')) el('kpi-cycles').textContent = stats.cycles_today ?? 0;
   if (el('kpi-deals')) el('kpi-deals').textContent = stats.deals_today ?? 0;
   if (el('kpi-blocked')) el('kpi-blocked').textContent = stats.blocked_today ?? 0;
@@ -1011,7 +1043,9 @@ function renderChips(st){
 
   const cover = el('cover-status');
   if (cover) {
-    if (stats.health === 'error' && stats.last_error) {
+    if (stats.cooldown_active) {
+      cover.innerHTML = '<span class="warn">🧊 風控冷卻中（預計 ' + esc(stats.cooldown_until || '') + ' 自動恢復，剩約 ' + esc(stats.cooldown_remaining_min ?? 0) + ' 分鐘）</span>';
+    } else if (stats.health === 'error' && stats.last_error) {
       cover.innerHTML = '<span class="bad">⚠ 異常：' + esc(stats.last_error.slice(0, 60)) + '</span>';
     } else if (st.monitoring) {
       cover.innerHTML = '<span class="ok">● 監控中' + (stats.last_cycle_at ? '（上次 ' + esc(stats.last_cycle_at) + '）' : '') + '</span>';
@@ -1432,8 +1466,12 @@ function collect(){
     autostart: el('autostart').checked,
     auto_monitor: el('auto-monitor').checked,
     max_post_age_minutes: Math.max(0, parseInt(el('max-age').value||'10',10)),
-    interval_seconds: Math.max(60, parseInt(el('interval').value||'2',10)*60),
+    interval_seconds: Math.max(60, parseInt(el('interval').value||'3',10)*60),
     max_posts_per_group: Math.max(10, parseInt(el('maxposts').value||'25',10)),
+    group_delay_min_seconds: Math.max(0, Math.min(60, parseInt(el('group-delay-min').value||'4',10))),
+    group_delay_max_seconds: Math.max(0, Math.min(120, parseInt(el('group-delay-max').value||'9',10))),
+    rate_limit_cooldown_minutes: Math.max(15, Math.min(360, parseInt(el('rate-limit-cooldown').value||'60',10))),
+    shuffle_groups: el('shuffle-groups').checked,
     profile_dir: (state.config && state.config.profile_dir) || 'data/ui_profile',
     theme: state.theme || 'system',
     health_alert_enabled: el('health-alert').checked,
@@ -1463,8 +1501,12 @@ async function load(){
   applyLanguage();
   const et = r.config.email && r.config.email.to;
   el('email-to').value = Array.isArray(et) ? et.join('\n') : (et || '');
-  el('interval').value = Math.max(1, Math.round((r.config.interval_seconds||120)/60));
+  el('interval').value = Math.max(1, Math.round((r.config.interval_seconds||180)/60));
   el('maxposts').value = r.config.max_posts_per_group||25;
+  el('group-delay-min').value = (r.config.group_delay_min_seconds ?? 4);
+  el('group-delay-max').value = (r.config.group_delay_max_seconds ?? 9);
+  el('rate-limit-cooldown').value = (r.config.rate_limit_cooldown_minutes ?? 60);
+  el('shuffle-groups').checked = r.config.shuffle_groups !== false;
   const mode = r.config.notify_mode || 'instant';
   document.querySelectorAll('input[name=notify_mode]').forEach(x=>{ x.checked = (x.value===mode); });
   el('digest-hour').value = (r.config.digest_hour ?? 21);

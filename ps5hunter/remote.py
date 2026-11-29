@@ -9,7 +9,8 @@ from dataclasses import dataclass
 
 from .sslutil import build_ssl_context
 
-_UA = "LowPriceHunter/1.4.3 (+https://github.com/a2003030700/LowPriceHunter)"
+_UA = "LowPriceHunter/1.4.4 (+https://github.com/a2003030700/LowPriceHunter)"
+_DISCORD_BOT_UA = "DiscordBot (https://github.com/a2003030700/LowPriceHunter, 1.4.4)"
 
 
 def _open_url(req: urllib.request.Request, timeout: int):
@@ -135,7 +136,7 @@ def poll_discord_messages(
         url,
         headers={
             "Authorization": f"Bot {bot_token}",
-            "User-Agent": _UA,
+            "User-Agent": _DISCORD_BOT_UA,
             "Accept": "application/json",
         },
     )
@@ -175,7 +176,7 @@ def send_discord_bot_reply(bot_token: str, channel_id: str, text: str, timeout: 
         headers={
             "Authorization": f"Bot {bot_token}",
             "Content-Type": "application/json",
-            "User-Agent": _UA,
+            "User-Agent": _DISCORD_BOT_UA,
             "Accept": "application/json",
         },
         method="POST",

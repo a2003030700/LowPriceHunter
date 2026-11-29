@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import random
 import re
 import time
 from dataclasses import dataclass, field
@@ -33,6 +34,10 @@ class CheckpointError(RuntimeError):
     """Facebook 跳出驗證碼／帳號檢查。"""
 
 
+class RateLimitError(RuntimeError):
+    """Facebook 頻率限制／暫時封鎖瀏覽功能（應立即中止本輪並進入長冷卻）。"""
+
+
 class LayoutError(RuntimeError):
     """頁面結構讀不到（版面改版或被擋）。"""
 
@@ -42,8 +47,77 @@ class GroupPausedError(LayoutError):
 
 
 _ACTION_LABEL_SUFFIX = "這則貼文採取的動作"
-_BLOCK_TEXTS = ("你暫時被封鎖", "帳號已被封鎖", "We suspended your account", "確認你的身分")
+_RATE_LIMIT_TEXTS = (
+    "你暫時遭到封鎖",
+    "你暫時被封鎖",
+    "看來你過度使用了這項功能",
+    "你已被暫時停用此功能",
+    "您暂时遭到封锁",
+    "看来你过度使用了这项功能",
+    "您已被暂时停用此功能",
+    "You’re Temporarily Blocked",
+    "You're Temporarily Blocked",
+    "It looks like you were misusing this feature",
+    "You’ve been temporarily blocked from using it",
+    "You've been temporarily blocked from using it",
+    "Temporarily Blocked",
+)
+_BLOCK_TEXTS = (
+    "帳號已被封鎖",
+    "帳戶已被封鎖",
+    "帳號已被停用",
+    "We suspended your account",
+    "確認你的身分",
+    "Confirm your identity",
+    "輸入安全碼",
+)
 _PAUSED_GROUP_TEXTS = ("此社團已暫停", "管理員已暫停此社團", "This group is paused")
+
+
+def detect_block_reason(url: str, body: str) -> tuple[str | None, str]:
+    """檢查頁面 URL 與內文是否命中風控限制或帳號檢查。
+
+    回傳 ``(kind, matched_marker)``，``kind`` 為 ``"rate_limit"``、``"checkpoint"`` 或 ``None``。
+    """
+    body_text = body or ""
+    body_lower = body_text.lower()
+    for marker in _RATE_LIMIT_TEXTS:
+        if marker.lower() in body_lower:
+            return "rate_limit", marker
+    url_lower = (url or "").lower()
+    if "checkpoint" in url_lower:
+        return "checkpoint", "checkpoint"
+    for marker in _BLOCK_TEXTS:
+        if marker.lower() in body_lower:
+            return "checkpoint", marker
+    return None, ""
+
+
+def is_group_paused_text(body: str) -> bool:
+    """判斷頁面內文是否顯示「社團已被管理員暫停」。"""
+    body_text = body or ""
+    return any(marker in body_text for marker in _PAUSED_GROUP_TEXTS)
+
+
+PAUSED_GROUP_COOLDOWN_SECONDS = 24 * 3600
+
+
+def compute_rate_limit_cooldown(base_minutes: int, hit_count: int) -> int:
+    """觸發 Facebook 頻率限制後的指數退避冷卻時間（分鐘，下限 15、上限 360）。"""
+    base = max(15, min(360, int(base_minutes or 60)))
+    step = max(0, int(hit_count) - 1)
+    return min(360, base * (2 ** min(step, 4)))
+
+
+def group_delay_seconds(min_sec: float, max_sec: float) -> float:
+    """計算切換社團時的擬人化隨機停頓秒數；兩者皆 <= 0 代表停用。"""
+    lo = max(0.0, float(min_sec or 0.0))
+    hi = max(lo, float(max_sec or 0.0))
+    if hi <= 0.0:
+        return 0.0
+    if hi == lo:
+        return lo
+    return random.uniform(lo, hi)
 
 # 這些通知不是「有新貼文」，不需要觸發掃描
 _IGNORE_NOTIF_PREFIXES = (
@@ -565,16 +639,22 @@ class FBScraper:
     # ------------------------------------------------------------ helpers
     def _check_blocked(self, page: Page) -> None:
         url = page.url or ""
-        if "checkpoint" in url:
-            raise CheckpointError("Facebook 跳出帳號檢查，請先用一般瀏覽器處理。")
         if "/login" in url and not self.is_logged_in():
             raise AuthError("Facebook 要求重新登入。")
+        body = ""
         try:
             body = page.inner_text("body", timeout=3000)
         except Exception:
-            return
-        if any(t in body for t in _BLOCK_TEXTS):
-            raise CheckpointError("Facebook 跳出帳號檢查／驗證碼，請先用一般瀏覽器處理。")
+            pass
+        kind, marker = detect_block_reason(url, body)
+        if kind == "rate_limit":
+            raise RateLimitError(
+                f"Facebook 頻率限制（{marker}）：暫時停用瀏覽功能，已立即停止掃描並進入冷卻。"
+            )
+        if kind == "checkpoint":
+            raise CheckpointError(
+                f"Facebook 跳出帳號檢查／驗證碼（{marker}），請先用一般瀏覽器處理。"
+            )
 
     def _dismiss_popups(self, page: Page) -> None:
         # 每個瀏覽器工作階段只需完整掃描彈窗一次，避免每個社團白等 2 秒
@@ -622,7 +702,7 @@ class FBScraper:
         self._dismiss_popups(page)
         try:
             head_body = page.inner_text("body", timeout=2000)[:2000]
-            if any(marker in head_body for marker in _PAUSED_GROUP_TEXTS):
+            if is_group_paused_text(head_body):
                 raise GroupPausedError(f"社團已被管理員暫停（{group_name}）")
         except GroupPausedError:
             raise
@@ -637,12 +717,21 @@ class FBScraper:
             self._check_blocked(page)
             body = ""
             try:
-                body = page.inner_text("body")[:300]
+                body = page.inner_text("body")[:500]
             except Exception:
                 pass
-            if any(marker in body for marker in _PAUSED_GROUP_TEXTS):
+            kind, marker = detect_block_reason(page.url or "", body)
+            if kind == "rate_limit":
+                raise RateLimitError(
+                    f"Facebook 頻率限制（{marker}）：暫時停用瀏覽功能，已立即停止掃描並進入冷卻。"
+                )
+            if kind == "checkpoint":
+                raise CheckpointError(
+                    f"Facebook 跳出帳號檢查／驗證碼（{marker}），請先用一般瀏覽器處理。"
+                )
+            if is_group_paused_text(body):
                 raise GroupPausedError(f"社團已被管理員暫停（{group_name}）")
-            raise LayoutError(f"讀不到社團貼文（{group_name}）。頁面片段：{body!r}")
+            raise LayoutError(f"讀不到社團貼文（{group_name}）。頁面片段：{body[:300]!r}")
 
         collected: dict[str, Post] = {}
         last_count = -1

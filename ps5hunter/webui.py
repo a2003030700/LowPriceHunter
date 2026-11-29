@@ -163,7 +163,17 @@ def _has_any_ready_channel(
     return False
 
 
-from .scraper import AuthError, CheckpointError, FBScraper, GroupPausedError, LayoutError
+from .scraper import (
+    PAUSED_GROUP_COOLDOWN_SECONDS,
+    AuthError,
+    CheckpointError,
+    FBScraper,
+    GroupPausedError,
+    LayoutError,
+    RateLimitError,
+    compute_rate_limit_cooldown as _compute_rate_limit_cooldown,
+    group_delay_seconds as _group_delay_seconds,
+)
 
 DATA = ROOT / "data"
 DATA.mkdir(parents=True, exist_ok=True)
@@ -216,8 +226,12 @@ DEFAULT_CONFIG = {
     "autostart": False,
     "auto_monitor": False,
     "max_post_age_minutes": 10,
-    "interval_seconds": 120,
+    "interval_seconds": 180,
     "max_posts_per_group": 25,
+    "group_delay_min_seconds": 4,
+    "group_delay_max_seconds": 9,
+    "rate_limit_cooldown_minutes": 60,
+    "shuffle_groups": True,
     "profile_dir": "data/ui_profile",
     "language": "zh-TW",
     "theme": "system",
@@ -369,6 +383,10 @@ class App:
         self._remote_tg_offset = 0
         self._remote_dc_last_id = ""
         self._remote_primed = False
+        self._remote_last_err_at = 0.0
+        self._paused_groups: dict[str, float] = {}
+        self._cooldown_until_wall = 0.0
+        self._rate_limit_hits = 0
         self._setup_logging()
         if self.config.get("auto_monitor"):
             threading.Timer(2.0, self.start_monitor).start()
@@ -416,9 +434,24 @@ class App:
             int(self.config.get("quiet_start_hour") or 1),
             int(self.config.get("quiet_end_hour") or 7),
         )
+        now_wall = time.time()
+        now_mono = time.monotonic()
+        cooldown_rem_sec = max(0.0, self._cooldown_until_wall - now_wall)
+        cooldown_active = cooldown_rem_sec > 1.0 and self.monitoring
+        cooldown_until = (
+            datetime.fromtimestamp(self._cooldown_until_wall).strftime("%H:%M")
+            if cooldown_active
+            else ""
+        )
+        paused_cnt = sum(1 for until in self._paused_groups.values() if until > now_mono)
         snap = dict(self._stats)
         snap["quiet_active"] = quiet_active
         snap["quiet_mode"] = str(self.config.get("quiet_mode") or "slow")
+        snap["cooldown_active"] = cooldown_active
+        snap["cooldown_until"] = cooldown_until
+        snap["cooldown_remaining_min"] = int((cooldown_rem_sec + 59) // 60) if cooldown_active else 0
+        snap["paused_groups_count"] = paused_cnt
+        snap["rate_limit_hits"] = self._rate_limit_hits
         return snap
 
     def _push_desktop_toast(
@@ -836,12 +869,23 @@ class App:
                 for r in (self.config.get("rules") or [])[:5]
             ) or "（無規則）"
             quiet_text = f"（勿擾：{snap['quiet_mode']}）" if snap.get("quiet_active") else ""
+            if snap.get("cooldown_active"):
+                state_text = f"🧊 風控冷卻中（預計 {snap.get('cooldown_until')} 自動恢復，剩約 {snap.get('cooldown_remaining_min')} 分）"
+            elif self.monitoring:
+                state_text = f"🟢 監控中{quiet_text}"
+            else:
+                state_text = "⏸️ 已停止"
+            paused_line = (
+                f"\n已靜默暫停社團：{snap['paused_groups_count']} 個"
+                if snap.get("paused_groups_count")
+                else ""
+            )
             return (
                 f"📊 Low Price Hunter v{__version__}\n"
-                f"狀態：{'🟢 監控中' if self.monitoring else '⏸️ 已停止'}{quiet_text}\n"
+                f"狀態：{state_text}\n"
                 f"今日掃描：{snap['cycles_today']} 輪｜命中：{snap['deals_today']} 筆｜攔截：{snap['blocked_today']} 筆\n"
                 f"上次掃描：{snap['last_cycle_at'] or '尚無'}（{snap['last_cycle_sec']:.1f} 秒）\n"
-                f"規則預算：{rules_summary}"
+                f"規則預算：{rules_summary}{paused_line}"
             )
         if cmd.action == "pause":
             if not self.monitoring:
@@ -928,8 +972,10 @@ class App:
                         if cmd:
                             reply = self._handle_remote_command(cmd)
                             send_telegram(tg_token, tg_chat, reply)
-                except Exception:  # noqa: BLE001
-                    pass
+                except Exception as exc:  # noqa: BLE001
+                    if (time.monotonic() - self._remote_last_err_at) >= 600:
+                        self._remote_last_err_at = time.monotonic()
+                        self.log(f"遠端指令（Telegram）輪詢異常：{exc}")
 
             if dc_token and dc_channel:
                 try:
@@ -943,8 +989,10 @@ class App:
                         if cmd:
                             reply = self._handle_remote_command(cmd)
                             send_discord_bot_reply(dc_token, dc_channel, reply)
-                except Exception:  # noqa: BLE001
-                    pass
+                except Exception as exc:  # noqa: BLE001
+                    if (time.monotonic() - self._remote_last_err_at) >= 600:
+                        self._remote_last_err_at = time.monotonic()
+                        self.log(f"遠端指令（Discord）輪詢異常：{exc}")
 
     def fetch_post(self, url: str) -> dict:
         parsed = urlparse(url or "")
@@ -1126,12 +1174,17 @@ class App:
         if not any(r.get("keywords") for r in self.config.get("rules", [])):
             return {"ok": False, "error": "請至少設定一條有關鍵字的監控規則。"}
         self.stop_event.clear()
+        self._cooldown_until_wall = 0.0
+        self._rate_limit_hits = 0
+        self._stats["health"] = "ok"
+        self._stats["last_error"] = ""
         self.monitor = threading.Thread(target=self._monitor_loop, daemon=True)
         self.monitor.start()
         return {"ok": True}
 
     def stop_monitor(self) -> dict:
         self.stop_event.set()
+        self._cooldown_until_wall = 0.0
         self.log("已要求停止監控")
         return {"ok": True}
 
@@ -1445,6 +1498,8 @@ class App:
                     first_run = False
                     store.set_baseline()
                     self._consecutive_failures = 0
+                    self._rate_limit_hits = 0
+                    self._cooldown_until_wall = 0.0
                     self._reset_daily_stats_if_needed()
                     self._stats["cycles_today"] += 1
                     self._stats["last_cycle_at"] = datetime.now().strftime("%H:%M:%S")
@@ -1452,6 +1507,39 @@ class App:
                     self._stats["health"] = "ok"
                     self._stats["last_error"] = ""
                     self._maybe_send_heartbeat()
+                except RateLimitError as exc:
+                    self._rate_limit_hits += 1
+                    base_cool = int(self.config.get("rate_limit_cooldown_minutes") or 60)
+                    cool_min = _compute_rate_limit_cooldown(base_cool, self._rate_limit_hits)
+                    cool_sec = cool_min * 60
+                    self._cooldown_until_wall = time.time() + cool_sec
+                    resume_str = datetime.fromtimestamp(self._cooldown_until_wall).strftime("%H:%M")
+                    self._stats["health"] = "cooldown"
+                    self._stats["last_error"] = f"風控冷卻中（預計 {resume_str} 恢復）"
+                    # 立刻釋放常駐瀏覽器，徹底停止對 Facebook 任何連線
+                    if fb is not None:
+                        try:
+                            fb.__exit__(None, None, None)
+                        except Exception:
+                            pass
+                        fb = None
+                    self.log(
+                        f"🛑 觸發 Facebook 頻率風控（連續第 {self._rate_limit_hits} 次）："
+                        f"已立刻中止本輪，自動冷卻 {cool_min} 分鐘（預計 {resume_str} 自動恢復）｜{exc}"
+                    )
+                    self._send_system_alert(
+                        "🛑 Low Price Hunter：觸發 Facebook 頻率風控，已自動熔斷冷卻",
+                        f"原因：{exc}\n"
+                        f"處置：已立刻停止本輪掃描（不再繼續請求剩餘社團）並關閉瀏覽器，\n"
+                        f"將自動冷卻 {cool_min} 分鐘，預計於 {resume_str} 自動恢復。\n\n"
+                        "建議：將掃描間隔調至 3–5 分鐘以上、取消勾選已暫停社團，並避免兩台電腦同帳號同時監控。",
+                        level="error",
+                    )
+                    if self.stop_event.wait(cool_sec):
+                        break
+                    self._cooldown_until_wall = 0.0
+                    self.log("風控冷卻結束，嘗試恢復掃描…")
+                    continue
                 except (AuthError, CheckpointError) as exc:
                     self._stats["health"] = "error"
                     self._stats["last_error"] = str(exc)
@@ -1699,9 +1787,10 @@ class App:
 
                 ready_channel = _has_any_ready_channel(channels, bot, recipients, channel_secrets)
 
+                now_mono = time.monotonic()
+                active_queue: list[tuple[dict, str, list[Rule]]] = []
+                skipped_paused = 0
                 for group in groups:
-                    if self.stop_event.is_set():
-                        break
                     if "rules" in group and isinstance(group["rules"], list):
                         names = {str(x) for x in group["rules"]}
                         group_rules = [r for r in rules if r.name in names]
@@ -1711,6 +1800,26 @@ class App:
                         self.log(f"跳過 {group.get('name')}：沒有套用任何規則")
                         continue
                     gid = group["url"].split("/groups/", 1)[1].split("/")[0].split("?")[0]
+                    paused_until = self._paused_groups.get(gid, 0.0)
+                    if paused_until > now_mono:
+                        skipped_paused += 1
+                        continue
+                    active_queue.append((group, gid, group_rules))
+                if skipped_paused:
+                    self.log(f"自動略過 {skipped_paused} 個已被管理員暫停的社團（24 小時冷卻靜默中）")
+                if self.config.get("shuffle_groups", True) and len(active_queue) > 1:
+                    random.shuffle(active_queue)
+
+                delay_min = float(self.config.get("group_delay_min_seconds", 4) or 0)
+                delay_max = float(self.config.get("group_delay_max_seconds", 9) or 0)
+
+                for idx, (group, gid, group_rules) in enumerate(active_queue):
+                    if self.stop_event.is_set():
+                        break
+                    if idx > 0:
+                        pause_sec = _group_delay_seconds(delay_min, delay_max)
+                        if pause_sec > 0 and self.stop_event.wait(pause_sec):
+                            break
                     cursor = store.get_cursor(gid)
                     stop_ts = None
                     if cursor and cursor.get("last_seen_ts"):
@@ -1735,9 +1844,13 @@ class App:
                             should_stop=self.stop_event.is_set,
                         )
                     except GroupPausedError:
-                        self.log(f"跳過 {group.get('name')}：社團已被管理員暫停")
+                        self._paused_groups[gid] = time.monotonic() + PAUSED_GROUP_COOLDOWN_SECONDS
+                        self.log(f"跳過 {group.get('name')}：社團已被管理員暫停（已自動靜默 24 小時）")
                         continue
-                    except (LayoutError, CheckpointError) as exc:
+                    except (RateLimitError, CheckpointError, AuthError):
+                        # 觸發風控或驗證必須立刻中止本輪，絕不繼續請求剩餘社團
+                        raise
+                    except LayoutError as exc:
                         self.log(f"跳過 {group.get('name')}：{exc}")
                         continue
                     if not posts:
@@ -2095,6 +2208,7 @@ class Handler(BaseHTTPRequestHandler):
                 if not isinstance(cfg, dict):
                     raise ValueError("config 格式錯誤")
                 APP.config = cfg
+                APP._paused_groups.clear()
                 save_config(cfg)
                 synced = sync_autostart(bool(cfg.get("autostart")))
                 APP.log("設定已儲存" + ("（已設定開機自動啟動）" if cfg.get("autostart") else ""))
