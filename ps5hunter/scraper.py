@@ -315,7 +315,7 @@ _CARDS_JS = ("""
       if (m) { pid = m[1]; break; }
       m = h.match(/[?&]set=(?:gm|pcb)\.(\d+)/);
       if (m) { pid = m[1]; break; }
-      m = h.match(/[?&](?:multi_permalinks|story_fbid)=(\d+)/);
+      m = h.match(/[?&](?:multi_permalinks|story_fbid|sale_post_id)=(\d+)/);
       if (m) { pid = m[1]; break; }
       if (!photoId) {
         m = h.match(/[?&]fbid=(\d+)/);
@@ -455,6 +455,32 @@ _CLICK_COMMENT_JS = """
   return true;
 }
 """ % _ACTION_LABEL_SUFFIX
+
+
+def _extract_group_post_url(url: str, default_group_id: str = "") -> tuple[str | None, str | None]:
+    """從 Facebook 網址中取出社團貼文直達連結（避免落入 Marketplace 造成無權限帳號打不開）。
+
+    回傳 ``(canonical_url, post_id)``；若只拿到 ``/share/p/<code>/`` 則 ``post_id`` 為 ``None``。
+    絕不回傳 ``/commerce/listing/`` 或 ``/marketplace/`` 網址。
+    """
+    decoded = unquote(url or "")
+    if not decoded:
+        return None, None
+    m = re.search(r"/groups/([^/?#]+)/(?:permalink|posts)/(\d+)", decoded)
+    if m:
+        gid, pid = m.group(1), m.group(2)
+        return f"https://www.facebook.com/groups/{gid}/posts/{pid}/", pid
+    m2 = re.search(r"[?&](?:sale_post_id|multi_permalinks)=(\d+)", decoded)
+    if m2:
+        pid = m2.group(1)
+        mg = re.search(r"/groups/([^/?#]+)/", decoded)
+        gid = mg.group(1) if mg else default_group_id
+        if gid:
+            return f"https://www.facebook.com/groups/{gid}/posts/{pid}/", pid
+    m3 = re.search(r"facebook\.com/share/p/([A-Za-z0-9_-]+)", decoded)
+    if m3:
+        return f"https://www.facebook.com/share/p/{m3.group(1)}/", None
+    return None, None
 
 
 def _post_text_from_title(title: str) -> str:
@@ -759,7 +785,10 @@ class FBScraper:
                     url = f"https://www.facebook.com/groups/{group_id}/posts/{pid}/"
                     key = f"{group_id}_{pid}"
                 elif commerce:
-                    url = f"https://www.facebook.com/commerce/listing/{commerce}/"
+                    # 商品買賣貼文優先於命中規則時解析社團貼文／分享連結，
+                    # 避免跳轉 Marketplace 導致未滿年齡／無 Marketplace 權限的帳號看到「此商品已不存在」
+                    url = None
+                    fallback_url = f"https://www.facebook.com/commerce/listing/{commerce}/"
                     key = f"{group_id}_c{commerce}"
                 elif photo_id:
                     url = None
@@ -845,6 +874,8 @@ class FBScraper:
                 if url is None and should_resolve:
                     try:
                         link = self.resolve_post_link(post)
+                        if not link and post.card_id is not None:
+                            link = self.resolve_share_link(post.card_id)
                         if link:
                             post.url = link
                             m = re.search(r"/(?:posts|permalink)/(\d+)", link)
@@ -1011,17 +1042,19 @@ class FBScraper:
         return body.strip()[:4000]
 
     def resolve_post_link(self, post: Post) -> str | None:
-        """點開貼文的「回應」，讓網址變成 /permalink/<id>/，再組出直達連結。"""
+        """點開貼文的「回應」，讓網址變成 /permalink/<id>/ 或 sale_post_id=<id>，再組出社團直達連結。"""
         assert self.page
         page = self.page
         snip = _body_snippet(post.text)
-        if len(snip) < 6:
+        if len(snip) < 6 and post.card_id is None:
             return None
-        for _ in range(4):
+        for attempt in range(4):
             try:
                 page.keyboard.press("Escape")
                 time.sleep(0.2)
-                idx = page.evaluate(_FIND_CARD_JS, snip)
+                idx = page.evaluate(_FIND_CARD_JS, snip) if len(snip) >= 6 else None
+                if idx is None and attempt == 0 and post.card_id is not None:
+                    idx = post.card_id
                 if idx is None:
                     page.evaluate("window.scrollBy(0, 3000)")
                     time.sleep(0.9)
@@ -1032,22 +1065,10 @@ class FBScraper:
                     continue
                 time.sleep(1.6)
                 url = page.url
-                m = re.search(r"/groups/(\d+)/(?:permalink|posts)/(\d+)", url)
-                if not m:
-                    m2 = re.search(r"sale_post_id=(\d+)", url)
-                    if m2:
-                        gid = re.search(r"/groups/(\d+)/", url)
-                        gid = gid.group(1) if gid else post.group_id
-                        m = None
-                        pid = m2.group(1)
-                        link = f"https://www.facebook.com/groups/{gid}/posts/{pid}/"
-                    else:
-                        link = None
-                else:
-                    link = f"https://www.facebook.com/groups/{m.group(1)}/posts/{m.group(2)}/"
+                link, _ = _extract_group_post_url(url, post.group_id)
                 page.keyboard.press("Escape")
                 time.sleep(0.4)
-                if "/permalink/" in page.url or "/posts/" in page.url:
+                if any(seg in page.url for seg in ("/permalink/", "/posts/", "/commerce/", "/marketplace/")):
                     page.go_back()
                     time.sleep(0.6)
                 if link:
@@ -1061,7 +1082,7 @@ class FBScraper:
         return None
 
     def resolve_share_link(self, card_id: int) -> str | None:
-        """點開該貼文的分享框，取出 /share/p/<code>/ 短連結。"""
+        """點開該貼文的分享框，取出社團貼文連結或 /share/p/<code>/ 短連結。"""
         assert self.page
         page = self.page
         for _attempt in range(2):
@@ -1076,10 +1097,9 @@ class FBScraper:
                         'div[role="dialog"] a[href]', "els => els.map(e => e.href)"
                     )
                     for href in hrefs:
-                        decoded = unquote(href)
-                        m = re.search(r"facebook\.com/share/p/([A-Za-z0-9_-]+)", decoded)
-                        if m:
-                            return f"https://www.facebook.com/share/p/{m.group(1)}/"
+                        link, _ = _extract_group_post_url(href)
+                        if link:
+                            return link
                     time.sleep(0.4)
             except Exception:
                 pass

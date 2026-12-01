@@ -221,5 +221,134 @@ class AntiBanCycleTest(unittest.TestCase):
         self.assertEqual(fb.calls, ["正常社團"])
 
 
+class CommerceGroupLinkTest(unittest.TestCase):
+    def test_extract_group_post_url_formats(self):
+        from ps5hunter.scraper import _extract_group_post_url
+
+        self.assertEqual(
+            _extract_group_post_url("https://www.facebook.com/groups/12345/permalink/998877/"),
+            ("https://www.facebook.com/groups/12345/posts/998877/", "998877"),
+        )
+        self.assertEqual(
+            _extract_group_post_url("https://www.facebook.com/groups/ps5tw/posts/112233/?comment_id=1"),
+            ("https://www.facebook.com/groups/ps5tw/posts/112233/", "112233"),
+        )
+        self.assertEqual(
+            _extract_group_post_url("https://www.facebook.com/groups/12345/?sale_post_id=556677"),
+            ("https://www.facebook.com/groups/12345/posts/556677/", "556677"),
+        )
+        self.assertEqual(
+            _extract_group_post_url("https://www.facebook.com/?sale_post_id=556677", "99999"),
+            ("https://www.facebook.com/groups/99999/posts/556677/", "556677"),
+        )
+        self.assertEqual(
+            _extract_group_post_url("https://www.facebook.com/share/p/1AbCdEf9/"),
+            ("https://www.facebook.com/share/p/1AbCdEf9/", None),
+        )
+        # 絕不回傳 commerce 或 marketplace 連結
+        self.assertEqual(
+            _extract_group_post_url("https://www.facebook.com/commerce/listing/888888/"),
+            (None, None),
+        )
+        self.assertEqual(
+            _extract_group_post_url("https://www.facebook.com/marketplace/item/888888/"),
+            (None, None),
+        )
+
+    def test_commerce_post_prefers_resolved_group_or_share_link(self):
+        from pathlib import Path
+        from ps5hunter.scraper import FBScraper
+
+        class DummyPage:
+            url = "https://www.facebook.com/groups/12345/"
+
+            def goto(self, *a, **kw):
+                pass
+
+            def wait_for_selector(self, *a, **kw):
+                pass
+
+            def inner_text(self, *a, **kw):
+                return "正常社團"
+
+            def evaluate(self, script, *args):
+                if isinstance(script, str) and "listing_title" in script:
+                    return [
+                        {
+                            "id": 0,
+                            "text": "雷博安 售 PS5 slim 數位版 10000 台北面交",
+                            "author": "雷博安",
+                            "image_url": "",
+                            "author_comments": [],
+                            "listing_title": "PS5 slim",
+                            "listing_price": "NT$10,000",
+                            "listing_original_price": "",
+                            "listing_status": "",
+                            "pid": None,
+                            "photo_id": None,
+                            "commerce": "777666555",
+                            "age": "2分鐘",
+                        }
+                    ]
+                return None
+
+            class mouse:
+                @staticmethod
+                def move(*a, **kw):
+                    pass
+
+                @staticmethod
+                def wheel(*a, **kw):
+                    pass
+
+        fb = FBScraper(Path("."))
+        fb.page = DummyPage()
+        fb._popups_dismissed = True
+        fb._check_blocked = lambda page: None
+        fb._dismiss_popups = lambda page: None
+        fb._expand_see_more = lambda page, idx, text, expand_keywords=None: text
+
+        # 情況 1：resolve_post_link 成功拿到社團貼文網址
+        fb.resolve_post_link = lambda post: "https://www.facebook.com/groups/12345/posts/998877/"
+        fb.resolve_share_link = lambda card_id: None
+        posts = fb.scrape_group(
+            "測試社團",
+            "https://www.facebook.com/groups/12345/",
+            max_posts=1,
+            max_scrolls=1,
+            resolve_when_post=lambda p: True,
+        )
+        self.assertEqual(len(posts), 1)
+        self.assertEqual(posts[0].url, "https://www.facebook.com/groups/12345/posts/998877/")
+        self.assertEqual(posts[0].key, "12345_998877")
+        self.assertEqual(posts[0].raw_key, "12345_c777666555")
+
+        # 情況 2：resolve_post_link 失敗，改由 resolve_share_link 拿到 /share/p/
+        fb.resolve_post_link = lambda post: None
+        fb.resolve_share_link = lambda card_id: "https://www.facebook.com/share/p/AbC123/"
+        posts2 = fb.scrape_group(
+            "測試社團",
+            "https://www.facebook.com/groups/12345/",
+            max_posts=1,
+            max_scrolls=1,
+            resolve_when_post=lambda p: True,
+        )
+        self.assertEqual(posts2[0].url, "https://www.facebook.com/share/p/AbC123/")
+        self.assertEqual(posts2[0].key, "12345_sAbC123")
+        self.assertEqual(posts2[0].raw_key, "12345_c777666555")
+
+        # 情況 3：兩者都拿不到，最後才退回 /commerce/listing/
+        fb.resolve_share_link = lambda card_id: None
+        posts3 = fb.scrape_group(
+            "測試社團",
+            "https://www.facebook.com/groups/12345/",
+            max_posts=1,
+            max_scrolls=1,
+            resolve_when_post=lambda p: True,
+        )
+        self.assertEqual(posts3[0].url, "https://www.facebook.com/commerce/listing/777666555/")
+        self.assertEqual(posts3[0].key, "12345_c777666555")
+
+
 if __name__ == "__main__":
     unittest.main()

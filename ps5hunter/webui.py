@@ -1947,6 +1947,7 @@ class App:
                                     key, group.get("name", ""), url, best_match.price, post.text, True,
                                     author=post_author, image_url=post_image,
                                 )
+                                _remember_raw_alias(store, post, group.get("name", ""), url)
                                 age_label = f"{post.age_minutes:.0f} 分鐘前" if post.age_minutes is not None else "時間不明"
                                 store.record_blocked(
                                     key, group.get("name", ""), post_author, url,
@@ -1966,6 +1967,7 @@ class App:
                                 rule_name=best_rule.name, author=post_author, image_url=post_image,
                                 status="勿擾靜音",
                             )
+                            _remember_raw_alias(store, post, group.get("name", ""), url)
                             store.record_price(
                                 key, best_rule.name, group.get("name", ""),
                                 best_match.price or 0, best_match.price_high,
@@ -1979,6 +1981,7 @@ class App:
                                 key, group.get("name", ""), url, best_match.price, post.text, False,
                                 rule_name=best_rule.name, author=post_author, image_url=post_image,
                             )
+                            _remember_raw_alias(store, post, group.get("name", ""), url)
                             store.record_price(
                                 key, best_rule.name, group.get("name", ""),
                                 best_match.price or 0, best_match.price_high,
