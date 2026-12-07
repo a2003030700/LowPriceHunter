@@ -612,7 +612,7 @@ class FBScraper:
             headless=self.headless,
             locale="zh-TW",
             timezone_id=self.timezone,
-            viewport={"width": 1400, "height": 950},
+            viewport={"width": random.randint(1360, 1440), "height": random.randint(890, 970)},
             args=[
                 "--disable-blink-features=AutomationControlled",
                 "--no-first-run",
@@ -772,6 +772,8 @@ class FBScraper:
             if should_stop and should_stop():
                 break
             cards = page.evaluate(_CARDS_JS)
+            step_seen = 0
+            step_new = 0
             for item in cards:
                 text = clean_fb_text(item.get("text") or "")
                 if not text or len(text) > 6000:
@@ -806,6 +808,7 @@ class FBScraper:
                     reached = True
                     break
                 if is_seen is not None and is_seen(key):
+                    step_seen += 1
                     consecutive_seen += 1
                     if consecutive_seen >= 3:
                         reached = True
@@ -862,6 +865,7 @@ class FBScraper:
                     raw_key=raw_key,
                 )
                 collected[raw_key] = post
+                step_new += 1
                 should_resolve = False
                 if url is None:
                     try:
@@ -893,6 +897,10 @@ class FBScraper:
                 if len(collected) >= max_posts:
                     break
 
+            # v1.5.0 首屏零捲動早停：已有游標的社團若首屏零新文且已有 >=2 篇已看過，
+            # 立刻結束不觸發任何向下捲頁與額外 GraphQL 分頁請求
+            if _step == 0 and is_seen is not None and step_new == 0 and step_seen >= 2:
+                reached = True
             if reached:
                 break
             if len(collected) >= max_posts:
@@ -906,16 +914,16 @@ class FBScraper:
             last_count = len(cards)
             last_collected = len(collected)
             try:
-                page.mouse.move(400, 400)
-                page.mouse.wheel(0, 3200)
+                page.mouse.move(random.randint(320, 620), random.randint(280, 520))
+                page.mouse.wheel(0, random.randint(2200, 3500))
                 page.evaluate(
                     "() => { const f = document.querySelector('div[role=\"feed\"]');"
                     " if (f) { f.scrollTop = f.scrollHeight; }"
-                    " else { window.scrollTo(0, document.body.scrollHeight); } }"
+                    " else { window.scrollBy(0, Math.floor(window.innerHeight * 2.2)); } }"
                 )
             except Exception:
                 pass
-            time.sleep(1.0)
+            time.sleep(random.uniform(0.9, 1.6))
 
         posts = list(collected.values())[:max_posts]
         return posts

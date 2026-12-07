@@ -364,6 +364,7 @@
     <span class="chip" id="chip-mon"><span class="dot"></span>監控：停止</span>
     <span class="chip" id="chip-bot"><span class="dot"></span>機器人信箱：檢查中</span>
     <span class="chip" id="chip-quiet" hidden><span class="dot"></span>勿擾模式</span>
+    <span class="chip" id="chip-smart" hidden><span class="dot"></span>智慧節流</span>
     <span class="chip" id="chip-cooldown" hidden><span class="dot"></span>風控冷卻中</span>
   </div>
 
@@ -627,8 +628,15 @@
     </div>
 
     <hr class="sep">
-    <h3>🛡️ 防 Facebook 風控保護（自動熔斷與擬人化停頓）</h3>
-    <div class="row">
+    <h3>🛡️ 防 Facebook 風控保護（v1.5 智慧冷熱分層、平滑滴灌與自動熔斷）</h3>
+    <div class="inline" style="margin-top:4px;">
+      <label><input type="checkbox" id="smart-pacing" checked> 啟用智慧抗風控排程（熱門社團維持高頻、冷門自動降頻＋平滑滴灌，減量 60%+）</label>
+    </div>
+    <div class="row" style="margin-top:6px;">
+      <div>
+        <label>每小時最大請求上限（次，建議 80–140，0＝不限）</label>
+        <input id="hourly-budget" type="number" min="0" max="600" value="120">
+      </div>
       <div>
         <label>切換社團最小停頓（秒）</label>
         <input id="group-delay-min" type="number" min="0" max="60" value="4">
@@ -643,9 +651,11 @@
       </div>
     </div>
     <div class="inline" style="margin-top:6px;">
-      <label><input type="checkbox" id="shuffle-groups" checked> 每輪隨機打亂社團掃描順序（降低固定節奏特徵）</label>
+      <label><input type="checkbox" id="circadian-slowdown" checked> 深夜擬人作息降頻（01:00–08:00 自動放慢節奏）</label>
+      <label><input type="checkbox" id="micro-break" checked> 每 40–65 次掃描隨機插入 3–5 分鐘自然小休</label>
+      <label><input type="checkbox" id="shuffle-groups" checked> 每輪隨機打亂社團掃描順序</label>
     </div>
-    <p class="hint">一旦偵測到「你暫時遭到封鎖／過度使用」，將立刻中止本輪並關閉瀏覽器進入自動冷卻（連續觸發會指數延長至最高 6 小時）並推播通知；已被管理員暫停的社團會自動靜默 24 小時不再重複開啟。</p>
+    <p class="hint">智慧排程會依各社團活躍度自動分層（🔥Hot 1×／🌤Warm 3×／❄️Cold 6×，一有新文立刻回升 Hot）、每次只掃 1 個到期社團消除連發突波，並於首屏無新文時零捲動早停；一旦觸發「暫時封鎖／過度使用」立刻中止並指數冷卻。</p>
 
     <div class="row">
       <div>
@@ -1022,6 +1032,20 @@ function renderChips(st){
       qChip.innerHTML = '<span class="dot"></span>🌙 勿擾：' + (mMap[stats.quiet_mode] || stats.quiet_mode);
     } else {
       qChip.hidden = true;
+    }
+  }
+  const smChip = el('chip-smart');
+  if (smChip) {
+    const sm = stats.smart || {};
+    if (st.monitoring && stats.smart_pacing_enabled && sm) {
+      smChip.hidden = false;
+      smChip.className = 'chip ' + (sm.on_break ? 'warn' : 'ok');
+      const bud = sm.hourly_budget ? (sm.requests_last_hour + '/' + sm.hourly_budget) : String(sm.requests_last_hour || 0);
+      smChip.innerHTML = sm.on_break
+        ? '<span class="dot"></span>☕ 自然小休中（預計 ' + esc(sm.break_until || '') + ' 恢復）'
+        : '<span class="dot"></span>⚡ 智慧排程：🔥' + (sm.hot||0) + ' 🌤' + (sm.warm||0) + ' ❄️' + (sm.cold||0) + '｜1h ' + esc(bud);
+    } else {
+      smChip.hidden = true;
     }
   }
   const cdChip = el('chip-cooldown');
@@ -1472,6 +1496,10 @@ function collect(){
     group_delay_max_seconds: Math.max(0, Math.min(120, parseInt(el('group-delay-max').value||'9',10))),
     rate_limit_cooldown_minutes: Math.max(15, Math.min(360, parseInt(el('rate-limit-cooldown').value||'60',10))),
     shuffle_groups: el('shuffle-groups').checked,
+    smart_pacing_enabled: el('smart-pacing').checked,
+    hourly_request_budget: Math.max(0, Math.min(600, parseInt(el('hourly-budget').value||'120',10))),
+    circadian_slowdown_enabled: el('circadian-slowdown').checked,
+    micro_break_enabled: el('micro-break').checked,
     profile_dir: (state.config && state.config.profile_dir) || 'data/ui_profile',
     theme: state.theme || 'system',
     health_alert_enabled: el('health-alert').checked,
@@ -1507,6 +1535,10 @@ async function load(){
   el('group-delay-max').value = (r.config.group_delay_max_seconds ?? 9);
   el('rate-limit-cooldown').value = (r.config.rate_limit_cooldown_minutes ?? 60);
   el('shuffle-groups').checked = r.config.shuffle_groups !== false;
+  el('smart-pacing').checked = r.config.smart_pacing_enabled !== false;
+  el('hourly-budget').value = (r.config.hourly_request_budget ?? 120);
+  el('circadian-slowdown').checked = r.config.circadian_slowdown_enabled !== false;
+  el('micro-break').checked = r.config.micro_break_enabled !== false;
   const mode = r.config.notify_mode || 'instant';
   document.querySelectorAll('input[name=notify_mode]').forEach(x=>{ x.checked = (x.value===mode); });
   el('digest-hour').value = (r.config.digest_hour ?? 21);

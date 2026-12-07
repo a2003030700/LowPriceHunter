@@ -65,6 +65,7 @@ from .remote import (
     poll_telegram_updates,
     send_discord_bot_reply,
 )
+from .scheduler import AdaptiveScheduler, random_browser_recycle_seconds
 try:  # PTT 價格調查是選用功能，缺少模組時不應影響主程式啟動
     from .ptt_survey import scan_ptt
 except Exception:  # noqa: BLE001
@@ -232,6 +233,10 @@ DEFAULT_CONFIG = {
     "group_delay_max_seconds": 9,
     "rate_limit_cooldown_minutes": 60,
     "shuffle_groups": True,
+    "smart_pacing_enabled": True,
+    "hourly_request_budget": 120,
+    "circadian_slowdown_enabled": True,
+    "micro_break_enabled": True,
     "profile_dir": "data/ui_profile",
     "language": "zh-TW",
     "theme": "system",
@@ -387,6 +392,10 @@ class App:
         self._paused_groups: dict[str, float] = {}
         self._cooldown_until_wall = 0.0
         self._rate_limit_hits = 0
+        self._scheduler = AdaptiveScheduler(
+            hourly_budget=int(self.config.get("hourly_request_budget", 120) or 0)
+        )
+        self._browser_recycle_sec = random_browser_recycle_seconds()
         self._setup_logging()
         if self.config.get("auto_monitor"):
             threading.Timer(2.0, self.start_monitor).start()
@@ -452,6 +461,11 @@ class App:
         snap["cooldown_remaining_min"] = int((cooldown_rem_sec + 59) // 60) if cooldown_active else 0
         snap["paused_groups_count"] = paused_cnt
         snap["rate_limit_hits"] = self._rate_limit_hits
+        snap["smart_pacing_enabled"] = bool(self.config.get("smart_pacing_enabled", True))
+        if hasattr(self, "_scheduler"):
+            snap["smart"] = self._scheduler.summary(
+                circadian_enabled=bool(self.config.get("circadian_slowdown_enabled", True))
+            )
         return snap
 
     def _push_desktop_toast(
@@ -880,12 +894,25 @@ class App:
                 if snap.get("paused_groups_count")
                 else ""
             )
+            smart_line = ""
+            sm = snap.get("smart") or {}
+            if snap.get("smart_pacing_enabled") and sm:
+                br_txt = f"｜☕ 小休至 {sm['break_until']}" if sm.get("on_break") else ""
+                bud_txt = (
+                    f"{sm.get('requests_last_hour', 0)}/{sm['hourly_budget']}"
+                    if sm.get("hourly_budget")
+                    else str(sm.get("requests_last_hour", 0))
+                )
+                smart_line = (
+                    f"\n智慧節流：🔥Hot {sm.get('hot', 0)} / 🌤Warm {sm.get('warm', 0)} / ❄️Cold {sm.get('cold', 0)}"
+                    f"｜近1小時 {bud_txt} 次{br_txt}"
+                )
             return (
                 f"📊 Low Price Hunter v{__version__}\n"
                 f"狀態：{state_text}\n"
                 f"今日掃描：{snap['cycles_today']} 輪｜命中：{snap['deals_today']} 筆｜攔截：{snap['blocked_today']} 筆\n"
                 f"上次掃描：{snap['last_cycle_at'] or '尚無'}（{snap['last_cycle_sec']:.1f} 秒）\n"
-                f"規則預算：{rules_summary}{paused_line}"
+                f"規則預算：{rules_summary}{smart_line}{paused_line}"
             )
         if cmd.action == "pause":
             if not self.monitoring:
@@ -1462,11 +1489,20 @@ class App:
     def _monitor_loop(self):
         store = Store(DB_PATH)
         first_run = store.is_fresh()
-        self.log("監控執行緒啟動（常駐瀏覽器快速模式）")
+        smart_init = bool(self.config.get("smart_pacing_enabled", True))
+        self.log(
+            "監控執行緒啟動（v1.5 智慧冷熱分層滴灌模式）"
+            if smart_init
+            else "監控執行緒啟動（常駐瀏覽器快速模式）"
+        )
         fb: FBScraper | None = None
         fb_started_at = 0.0
         fb_profile: Path | None = None
+        self._browser_recycle_sec = random_browser_recycle_seconds()
         quiet_paused_logged = False
+        break_logged_until = 0.0
+        budget_logged_at = 0.0
+        paced_scans_in_round = 0
         try:
             while not self.stop_event.is_set():
                 quiet_enabled = bool(self.config.get("quiet_hours_enabled"))
@@ -1491,24 +1527,114 @@ class App:
                     continue
                 quiet_paused_logged = False
 
+                smart_mode = bool(self.config.get("smart_pacing_enabled", True)) and not first_run
+                if smart_mode:
+                    rules = [rule_from_dict(r) for r in self.config.get("rules", [])]
+                    active_queue, _ = self._active_group_entries(rules, log_skips=False)
+                    if not active_queue:
+                        if self.stop_event.wait(30):
+                            break
+                        continue
+                    base_interval = float(self.config.get("interval_seconds") or 180)
+                    self._scheduler.budget.set_limit(
+                        int(self.config.get("hourly_request_budget", 120) or 0)
+                    )
+                    active_ids = [gid for _, gid, _ in active_queue]
+                    self._scheduler.sync_groups(active_ids, base_interval=base_interval)
+                    delay_min = float(self.config.get("group_delay_min_seconds", 4) or 0)
+                    delay_max = float(self.config.get("group_delay_max_seconds", 9) or 0)
+                    # 滴灌模式下單社團間最小間隔至少 6 秒，避免連續突波
+                    gid, wait_sec = self._scheduler.pick_next(
+                        active_ids,
+                        min_gap_sec=max(6.0, delay_min),
+                        max_gap_sec=max(12.0, delay_max * 1.6),
+                    )
+                    if gid is None:
+                        now_w = time.time()
+                        br_rem = self._scheduler.breaks.remaining_seconds(now_w)
+                        if br_rem > 5.0 and abs(self._scheduler.breaks.break_until - break_logged_until) > 1.0:
+                            break_logged_until = self._scheduler.breaks.break_until
+                            resume_s = datetime.fromtimestamp(break_logged_until).strftime("%H:%M")
+                            self.log(f"☕ 智慧排程：進入自然小休約 {int((br_rem + 30) // 60)} 分鐘（預計 {resume_s} 恢復）")
+                        elif br_rem <= 1.0 and self._scheduler.budget.wait_seconds(now_w) > 5.0:
+                            if (now_w - budget_logged_at) >= 300:
+                                budget_logged_at = now_w
+                                used = self._scheduler.budget.used(now_w)
+                                lim = self._scheduler.budget.max_per_hour
+                                self.log(f"⏳ 智慧排程：已達每小時請求上限（{used}/{lim} 次），等待配額釋放…")
+                        if self.stop_event.wait(min(max(1.0, wait_sec), 30.0)):
+                            break
+                        continue
+
                 cycle_t0 = time.monotonic()
                 try:
                     profile = self._profile_dir()
-                    # 每 60 分鐘或更換設定檔時定期重啟 Chrome，避免長時掛機吃滿記憶體
+                    # 隨機 90–180 分鐘或更換設定檔時定期重啟 Chrome，避免固定整點特徵與記憶體膨脹
                     if fb is not None and (
-                        fb_profile != profile or (time.monotonic() - fb_started_at) >= 3600
+                        fb_profile != profile
+                        or (time.monotonic() - fb_started_at) >= self._browser_recycle_sec
                     ):
                         try:
                             fb.__exit__(None, None, None)
                         except Exception:
                             pass
                         fb = None
+                        self._browser_recycle_sec = random_browser_recycle_seconds()
                     if fb is None:
                         with self.browser_lock:
                             fb = FBScraper(profile, channel="chrome", headless=True)
                             fb.__enter__()
                             fb_started_at = time.monotonic()
                             fb_profile = profile
+                    if smart_mode:
+                        entry = next((item for item in active_queue if item[1] == gid), None)
+                        if entry is None:
+                            continue
+                        group_obj, _, group_rules = entry
+                        quiet_slow = (
+                            max(120.0, float(self.config.get("quiet_interval_minutes") or 15) * 60.0)
+                            if (quiet_active and quiet_mode == "slow")
+                            else None
+                        )
+                        new_cnt, paused_hit = self._paced_scan_group(
+                            store,
+                            fb,
+                            group_obj,
+                            gid,
+                            group_rules,
+                            quiet_mute=(quiet_active and quiet_mode == "mute"),
+                        )
+                        if not paused_hit:
+                            tier, next_sec, _ = self._scheduler.record_result(
+                                gid,
+                                new_posts=new_cnt,
+                                base_interval=base_interval,
+                                circadian_enabled=bool(self.config.get("circadian_slowdown_enabled", True)),
+                                micro_break_enabled=bool(self.config.get("micro_break_enabled", True)),
+                                quiet_slow_interval=quiet_slow,
+                            )
+                            tier_badge = {"hot": "🔥Hot", "warm": "🌤Warm", "cold": "❄️Cold"}.get(tier, tier)
+                            elapsed_one = time.monotonic() - cycle_t0
+                            new_label = f"新文 {new_cnt} 篇" if new_cnt > 0 else "無新文"
+                            self.log(
+                                f"掃描 {group_obj.get('name', '社團')}：{new_label}"
+                                f"（{elapsed_one:.1f} 秒｜{tier_badge}｜下次約 {next_sec / 60:.1f} 分）"
+                            )
+                        self._consecutive_failures = 0
+                        self._rate_limit_hits = 0
+                        self._cooldown_until_wall = 0.0
+                        self._reset_daily_stats_if_needed()
+                        paced_scans_in_round += 1
+                        if paced_scans_in_round >= max(1, len(active_ids)):
+                            self._stats["cycles_today"] += 1
+                            paced_scans_in_round = 0
+                        self._stats["last_cycle_at"] = datetime.now().strftime("%H:%M:%S")
+                        self._stats["last_cycle_sec"] = round(time.monotonic() - cycle_t0, 1)
+                        self._stats["health"] = "ok"
+                        self._stats["last_error"] = ""
+                        self._maybe_send_heartbeat()
+                        continue
+
                     self._cycle(store, first_run, fb=fb, quiet_mute=(quiet_active and quiet_mode == "mute"))
                     first_run = False
                     store.set_baseline()
@@ -1774,6 +1900,278 @@ class App:
         self.log("通知失敗：沒有任何渠道成功，游標暫不推進")
         return False
 
+    def _active_group_entries(
+        self, rules: list[Rule], *, log_skips: bool = True
+    ) -> tuple[list[tuple[dict, str, list[Rule]]], int]:
+        groups = self.config.get("groups", [])
+        now_mono = time.monotonic()
+        active_queue: list[tuple[dict, str, list[Rule]]] = []
+        skipped_paused = 0
+        for group in groups:
+            if "rules" in group and isinstance(group["rules"], list):
+                names = {str(x) for x in group["rules"]}
+                group_rules = [r for r in rules if r.name in names]
+            else:
+                group_rules = rules
+            if not group_rules:
+                if log_skips:
+                    self.log(f"跳過 {group.get('name')}：沒有套用任何規則")
+                continue
+            gid = group["url"].split("/groups/", 1)[1].split("/")[0].split("?")[0]
+            paused_until = self._paused_groups.get(gid, 0.0)
+            if paused_until > now_mono:
+                skipped_paused += 1
+                continue
+            active_queue.append((group, gid, group_rules))
+        return active_queue, skipped_paused
+
+    def _scan_group_body(
+        self,
+        store: Store,
+        fb: FBScraper,
+        group: dict,
+        gid: str,
+        group_rules: list[Rule],
+        *,
+        first_run: bool,
+        quiet_mute: bool,
+        ready_channel: bool,
+        blocked_sellers: list[str],
+        channels: list[str],
+        bot: dict,
+        recipients: list[str],
+        channel_secrets: dict,
+    ) -> tuple[int, bool]:
+        """掃描單一社團並處理判定／去重／推播。回傳 ``(new_unseen_count, was_paused)``。"""
+        cursor = store.get_cursor(gid)
+        stop_ts = None
+        if cursor and cursor.get("last_seen_ts"):
+            try:
+                stop_ts = datetime.fromisoformat(cursor["last_seen_ts"])
+            except ValueError:
+                stop_ts = None
+        expand_kws: list[str] = []
+        for r in group_rules:
+            expand_kws.extend(r.keywords)
+            expand_kws.extend(r.require)
+        try:
+            posts = fb.scrape_group(
+                group.get("name") or "社團",
+                group["url"],
+                max_posts=int(self.config.get("max_posts_per_group") or 30),
+                stop_at_post_id=(cursor or {}).get("last_post_id"),
+                stop_at_ts=stop_ts,
+                expand_keywords=expand_kws,
+                resolve_when_post=lambda p, gr=group_rules: any(analyze_post(p, r).matched for r in gr),
+                is_seen=(store.seen if cursor is not None else None),
+                should_stop=self.stop_event.is_set,
+            )
+        except GroupPausedError:
+            self._paused_groups[gid] = time.monotonic() + PAUSED_GROUP_COOLDOWN_SECONDS
+            self.log(f"跳過 {group.get('name')}：社團已被管理員暫停（已自動靜默 24 小時）")
+            return 0, True
+        except (RateLimitError, CheckpointError, AuthError):
+            # 觸發風控或驗證必須立刻中止，絕不繼續請求剩餘社團
+            raise
+        except LayoutError as exc:
+            self.log(f"跳過 {group.get('name')}：{exc}")
+            return 0, False
+        if not posts:
+            return 0, False
+
+        newest = _newest_post(posts)
+        newest_ts = (
+            newest.created_at.isoformat(timespec="seconds")
+            if newest.created_at is not None
+            else None
+        )
+        newest_id = newest.post_id or newest.key
+
+        if first_run and cursor is None:
+            for post in posts:
+                store.remember(
+                    post.key, group.get("name", ""), post.url or group["url"],
+                    None, post.text, True,
+                )
+            store.set_cursor(gid, newest_id, newest_ts)
+            self.log(f"首次掃描 {group.get('name')}：建立游標（{len(posts)} 篇，不補發）")
+            return len(posts), False
+
+        group_ok = True
+        new_unseen = 0
+        max_age = float(self.config.get("max_post_age_minutes") or 0)
+        for post in posts:
+            key = post.key
+            raw_key = str(getattr(post, "raw_key", "") or "")
+            if store.seen(key) or (raw_key and store.seen(raw_key)):
+                continue
+            new_unseen += 1
+            post.text = clean_fb_text(post.text)
+            url = post.url or group["url"]
+            post_author = str(getattr(post, "author", "") or "")
+            post_image = str(getattr(post, "image_url", "") or "")
+            hit_seller = is_seller_blocked(post_author, blocked_sellers)
+            if hit_seller:
+                store.remember(
+                    key, group.get("name", ""), url, None, post.text, True,
+                    author=post_author, image_url=post_image,
+                )
+                store.record_blocked(
+                    key, group.get("name", ""), post_author, url,
+                    "黑名單", f"賣家黑名單（{hit_seller}）", None,
+                    post.short_text, image_url=post_image,
+                )
+                self._reset_daily_stats_if_needed()
+                self._stats["blocked_today"] += 1
+                continue
+
+            best_rule = None
+            best_match = None
+            audit_candidate = None
+            for rule in group_rules:
+                result = analyze_post(post, rule)
+                if result.matched:
+                    if best_match is None or (result.price or 10**9) < (best_match.price or 10**9):
+                        best_rule, best_match = rule, result
+                elif audit_candidate is None and result.reason and not str(result.reason).startswith("沒有命中關鍵字"):
+                    audit_candidate = (rule, result)
+            if best_match is None:
+                store.remember(
+                    key, group.get("name", ""), url, None, post.text, True,
+                    author=post_author, image_url=post_image,
+                )
+                if audit_candidate is not None:
+                    a_rule, a_res = audit_candidate
+                    store.record_blocked(
+                        key, group.get("name", ""), post_author, url,
+                        a_rule.name, a_res.reason, a_res.price,
+                        post.short_text, image_url=post_image,
+                    )
+                    self._reset_daily_stats_if_needed()
+                    self._stats["blocked_today"] += 1
+                continue
+            if max_age > 0:
+                too_old = post.age_minutes is not None and post.age_minutes > max_age
+                unknown_without_cursor = post.age_minutes is None and cursor is None
+                if too_old or unknown_without_cursor:
+                    store.remember(
+                        key, group.get("name", ""), url, best_match.price, post.text, True,
+                        author=post_author, image_url=post_image,
+                    )
+                    _remember_raw_alias(store, post, group.get("name", ""), url)
+                    age_label = f"{post.age_minutes:.0f} 分鐘前" if post.age_minutes is not None else "時間不明"
+                    store.record_blocked(
+                        key, group.get("name", ""), post_author, url,
+                        best_rule.name, f"超過時效上限（{age_label}）", best_match.price,
+                        post.short_text, image_url=post_image,
+                    )
+                    self._reset_daily_stats_if_needed()
+                    self._stats["blocked_today"] += 1
+                    self.log(
+                        f"略過非 {max_age:g} 分鐘內貼文：{best_rule.name}"
+                        f"（{post.age_minutes if post.age_minutes is not None else '時間不明'}）"
+                    )
+                    continue
+            if quiet_mute:
+                store.remember(
+                    key, group.get("name", ""), url, best_match.price, post.text, False,
+                    rule_name=best_rule.name, author=post_author, image_url=post_image,
+                    status="勿擾靜音",
+                )
+                _remember_raw_alias(store, post, group.get("name", ""), url)
+                store.record_price(
+                    key, best_rule.name, group.get("name", ""),
+                    best_match.price or 0, best_match.price_high,
+                )
+                self._reset_daily_stats_if_needed()
+                self._stats["deals_today"] += 1
+                self.log(f"勿擾靜音（已收錄至歷史紀錄）：{best_rule.name} NT${(best_match.price or 0):,}")
+                continue
+            if self.config.get("notify_mode") == "digest":
+                store.remember(
+                    key, group.get("name", ""), url, best_match.price, post.text, False,
+                    rule_name=best_rule.name, author=post_author, image_url=post_image,
+                )
+                _remember_raw_alias(store, post, group.get("name", ""), url)
+                store.record_price(
+                    key, best_rule.name, group.get("name", ""),
+                    best_match.price or 0, best_match.price_high,
+                )
+                self._reset_daily_stats_if_needed()
+                self._stats["deals_today"] += 1
+                self.log(f"加入每日摘要：{best_rule.name} NT${best_match.price:,}")
+                continue
+            if not ready_channel:
+                self.log("符合條件但沒有任何已設定的通知渠道（Email／Discord／Telegram），游標暫不推進")
+                group_ok = False
+                continue
+            item = {
+                "post": post,
+                "key": key,
+                "url": url,
+                "group": group.get("name", ""),
+                "group_id": gid,
+                "rule": best_rule,
+                "match": best_match,
+                "global": _global_key(post),
+                "fp": _content_fingerprint(post),
+                "risk": find_risk_words(post.short_text),
+            }
+            if not self._dispatch_immediate(
+                store, item, channels, bot, recipients, channel_secrets
+            ):
+                group_ok = False
+
+        if group_ok:
+            store.set_cursor(gid, newest_id, newest_ts)
+        else:
+            self.log(f"{group.get('name', '')}：有貼文未成功通知，游標不推進，下輪重試")
+        return new_unseen, False
+
+    def _paced_scan_group(
+        self,
+        store: Store,
+        fb: FBScraper,
+        group: dict,
+        gid: str,
+        group_rules: list[Rule],
+        *,
+        quiet_mute: bool = False,
+    ) -> tuple[int, bool]:
+        """滴灌模式：在 browser_lock 內掃描單一社團並觸發每日摘要檢查。"""
+        blocked_sellers = parse_blocked_sellers(self.config.get("blocked_sellers"))
+        recipients = parse_recipients((self.config.get("email") or {}).get("to", ""))
+        bot = ensure_bot()
+        channels = self.config.get("notify_channels") or ["email"]
+        try:
+            channel_secrets = CHANNEL_STORE.load()
+        except Exception:  # noqa: BLE001
+            channel_secrets = {}
+        ready_channel = _has_any_ready_channel(channels, bot, recipients, channel_secrets)
+
+        with self.browser_lock:
+            if not fb.is_logged_in():
+                self.login = {"status": "error", "account": ""}
+                raise AuthError("尚未登入 Facebook")
+            self.login = {"status": "ok", "account": self.login.get("account", "")}
+            new_cnt, was_paused = self._scan_group_body(
+                store,
+                fb,
+                group,
+                gid,
+                group_rules,
+                first_run=False,
+                quiet_mute=quiet_mute,
+                ready_channel=ready_channel,
+                blocked_sellers=blocked_sellers,
+                channels=channels,
+                bot=bot,
+                recipients=recipients,
+                channel_secrets=channel_secrets,
+            )
+        self._maybe_send_digest(store, bot, recipients)
+        return new_cnt, was_paused
+
     def _cycle(self, store: Store, first_run: bool, fb: FBScraper | None = None, *, quiet_mute: bool = False):
         cycle_t0 = time.monotonic()
         rules = [rule_from_dict(r) for r in self.config.get("rules", [])]
@@ -1802,24 +2200,7 @@ class App:
 
                 ready_channel = _has_any_ready_channel(channels, bot, recipients, channel_secrets)
 
-                now_mono = time.monotonic()
-                active_queue: list[tuple[dict, str, list[Rule]]] = []
-                skipped_paused = 0
-                for group in groups:
-                    if "rules" in group and isinstance(group["rules"], list):
-                        names = {str(x) for x in group["rules"]}
-                        group_rules = [r for r in rules if r.name in names]
-                    else:
-                        group_rules = rules
-                    if not group_rules:
-                        self.log(f"跳過 {group.get('name')}：沒有套用任何規則")
-                        continue
-                    gid = group["url"].split("/groups/", 1)[1].split("/")[0].split("?")[0]
-                    paused_until = self._paused_groups.get(gid, 0.0)
-                    if paused_until > now_mono:
-                        skipped_paused += 1
-                        continue
-                    active_queue.append((group, gid, group_rules))
+                active_queue, skipped_paused = self._active_group_entries(rules, log_skips=True)
                 if skipped_paused:
                     self.log(f"自動略過 {skipped_paused} 個已被管理員暫停的社團（24 小時冷卻靜默中）")
                 if self.config.get("shuffle_groups", True) and len(active_queue) > 1:
@@ -1835,186 +2216,21 @@ class App:
                         pause_sec = _group_delay_seconds(delay_min, delay_max)
                         if pause_sec > 0 and self.stop_event.wait(pause_sec):
                             break
-                    cursor = store.get_cursor(gid)
-                    stop_ts = None
-                    if cursor and cursor.get("last_seen_ts"):
-                        try:
-                            stop_ts = datetime.fromisoformat(cursor["last_seen_ts"])
-                        except ValueError:
-                            stop_ts = None
-                    expand_kws: list[str] = []
-                    for r in group_rules:
-                        expand_kws.extend(r.keywords)
-                        expand_kws.extend(r.require)
-                    try:
-                        posts = fb.scrape_group(
-                            group.get("name") or "社團",
-                            group["url"],
-                            max_posts=int(self.config.get("max_posts_per_group") or 30),
-                            stop_at_post_id=(cursor or {}).get("last_post_id"),
-                            stop_at_ts=stop_ts,
-                            expand_keywords=expand_kws,
-                            resolve_when_post=lambda p, gr=group_rules: any(analyze_post(p, r).matched for r in gr),
-                            is_seen=(store.seen if cursor is not None else None),
-                            should_stop=self.stop_event.is_set,
-                        )
-                    except GroupPausedError:
-                        self._paused_groups[gid] = time.monotonic() + PAUSED_GROUP_COOLDOWN_SECONDS
-                        self.log(f"跳過 {group.get('name')}：社團已被管理員暫停（已自動靜默 24 小時）")
-                        continue
-                    except (RateLimitError, CheckpointError, AuthError):
-                        # 觸發風控或驗證必須立刻中止本輪，絕不繼續請求剩餘社團
-                        raise
-                    except LayoutError as exc:
-                        self.log(f"跳過 {group.get('name')}：{exc}")
-                        continue
-                    if not posts:
-                        continue
-                    newest = _newest_post(posts)
-                    newest_ts = (
-                        newest.created_at.isoformat(timespec="seconds")
-                        if newest.created_at is not None
-                        else None
+                    self._scan_group_body(
+                        store,
+                        fb,
+                        group,
+                        gid,
+                        group_rules,
+                        first_run=first_run,
+                        quiet_mute=quiet_mute,
+                        ready_channel=ready_channel,
+                        blocked_sellers=blocked_sellers,
+                        channels=channels,
+                        bot=bot,
+                        recipients=recipients,
+                        channel_secrets=channel_secrets,
                     )
-                    newest_id = newest.post_id or newest.key
-
-                    if first_run and cursor is None:
-                        for post in posts:
-                            store.remember(
-                                post.key, group.get("name", ""), post.url or group["url"],
-                                None, post.text, True,
-                            )
-                        store.set_cursor(gid, newest_id, newest_ts)
-                        self.log(f"首次掃描 {group.get('name')}：建立游標（{len(posts)} 篇，不補發）")
-                        continue
-
-                    group_ok = True
-                    max_age = float(self.config.get("max_post_age_minutes") or 0)
-                    for post in posts:
-                        key = post.key
-                        raw_key = str(getattr(post, "raw_key", "") or "")
-                        if store.seen(key) or (raw_key and store.seen(raw_key)):
-                            continue
-                        post.text = clean_fb_text(post.text)
-                        url = post.url or group["url"]
-                        post_author = str(getattr(post, "author", "") or "")
-                        post_image = str(getattr(post, "image_url", "") or "")
-                        hit_seller = is_seller_blocked(post_author, blocked_sellers)
-                        if hit_seller:
-                            store.remember(
-                                key, group.get("name", ""), url, None, post.text, True,
-                                author=post_author, image_url=post_image,
-                            )
-                            store.record_blocked(
-                                key, group.get("name", ""), post_author, url,
-                                "黑名單", f"賣家黑名單（{hit_seller}）", None,
-                                post.short_text, image_url=post_image,
-                            )
-                            self._reset_daily_stats_if_needed()
-                            self._stats["blocked_today"] += 1
-                            continue
-
-                        best_rule = None
-                        best_match = None
-                        audit_candidate = None
-                        for rule in group_rules:
-                            result = analyze_post(post, rule)
-                            if result.matched:
-                                if best_match is None or (result.price or 10**9) < (best_match.price or 10**9):
-                                    best_rule, best_match = rule, result
-                            elif audit_candidate is None and result.reason and not str(result.reason).startswith("沒有命中關鍵字"):
-                                audit_candidate = (rule, result)
-                        if best_match is None:
-                            store.remember(
-                                key, group.get("name", ""), url, None, post.text, True,
-                                author=post_author, image_url=post_image,
-                            )
-                            if audit_candidate is not None:
-                                a_rule, a_res = audit_candidate
-                                store.record_blocked(
-                                    key, group.get("name", ""), post_author, url,
-                                    a_rule.name, a_res.reason, a_res.price,
-                                    post.short_text, image_url=post_image,
-                                )
-                                self._reset_daily_stats_if_needed()
-                                self._stats["blocked_today"] += 1
-                            continue
-                        if max_age > 0:
-                            too_old = post.age_minutes is not None and post.age_minutes > max_age
-                            unknown_without_cursor = post.age_minutes is None and cursor is None
-                            if too_old or unknown_without_cursor:
-                                store.remember(
-                                    key, group.get("name", ""), url, best_match.price, post.text, True,
-                                    author=post_author, image_url=post_image,
-                                )
-                                _remember_raw_alias(store, post, group.get("name", ""), url)
-                                age_label = f"{post.age_minutes:.0f} 分鐘前" if post.age_minutes is not None else "時間不明"
-                                store.record_blocked(
-                                    key, group.get("name", ""), post_author, url,
-                                    best_rule.name, f"超過時效上限（{age_label}）", best_match.price,
-                                    post.short_text, image_url=post_image,
-                                )
-                                self._reset_daily_stats_if_needed()
-                                self._stats["blocked_today"] += 1
-                                self.log(
-                                    f"略過非 {max_age:g} 分鐘內貼文：{best_rule.name}"
-                                    f"（{post.age_minutes if post.age_minutes is not None else '時間不明'}）"
-                                )
-                                continue
-                        if quiet_mute:
-                            store.remember(
-                                key, group.get("name", ""), url, best_match.price, post.text, False,
-                                rule_name=best_rule.name, author=post_author, image_url=post_image,
-                                status="勿擾靜音",
-                            )
-                            _remember_raw_alias(store, post, group.get("name", ""), url)
-                            store.record_price(
-                                key, best_rule.name, group.get("name", ""),
-                                best_match.price or 0, best_match.price_high,
-                            )
-                            self._reset_daily_stats_if_needed()
-                            self._stats["deals_today"] += 1
-                            self.log(f"勿擾靜音（已收錄至歷史紀錄）：{best_rule.name} NT${(best_match.price or 0):,}")
-                            continue
-                        if self.config.get("notify_mode") == "digest":
-                            store.remember(
-                                key, group.get("name", ""), url, best_match.price, post.text, False,
-                                rule_name=best_rule.name, author=post_author, image_url=post_image,
-                            )
-                            _remember_raw_alias(store, post, group.get("name", ""), url)
-                            store.record_price(
-                                key, best_rule.name, group.get("name", ""),
-                                best_match.price or 0, best_match.price_high,
-                            )
-                            self._reset_daily_stats_if_needed()
-                            self._stats["deals_today"] += 1
-                            self.log(f"加入每日摘要：{best_rule.name} NT${best_match.price:,}")
-                            continue
-                        if not ready_channel:
-                            self.log("符合條件但沒有任何已設定的通知渠道（Email／Discord／Telegram），游標暫不推進")
-                            group_ok = False
-                            continue
-                        item = {
-                            "post": post,
-                            "key": key,
-                            "url": url,
-                            "group": group.get("name", ""),
-                            "group_id": gid,
-                            "rule": best_rule,
-                            "match": best_match,
-                            "global": _global_key(post),
-                            "fp": _content_fingerprint(post),
-                            "risk": find_risk_words(post.short_text),
-                        }
-                        if not self._dispatch_immediate(
-                            store, item, channels, bot, recipients, channel_secrets
-                        ):
-                            group_ok = False
-
-                    if group_ok:
-                        store.set_cursor(gid, newest_id, newest_ts)
-                    else:
-                        self.log(f"{group.get('name', '')}：有貼文未成功通知，游標不推進，下輪重試")
             finally:
                 if own_fb and fb is not None:
                     try:
@@ -2227,6 +2443,7 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError("config 格式錯誤")
                 APP.config = cfg
                 APP._paused_groups.clear()
+                APP._scheduler.budget.set_limit(int(cfg.get("hourly_request_budget", 120) or 0))
                 save_config(cfg)
                 synced = sync_autostart(bool(cfg.get("autostart")))
                 APP.log("設定已儲存" + ("（已設定開機自動啟動）" if cfg.get("autostart") else ""))
