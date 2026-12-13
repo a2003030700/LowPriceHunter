@@ -472,12 +472,25 @@
       <span style="font-size:13px;font-weight:700;color:var(--ink-2);">⚡ 商品規則一鍵範本庫</span>
       <select id="preset-select">
         <option value="">選擇常見二手商品範本…</option>
-        <option value="ps5">PS5 主機（非 Pro，排除遊戲片／手把／Pro）</option>
-        <option value="ps5_pro">PS5 Pro 主機</option>
-        <option value="switch_oled">Nintendo Switch OLED 主機</option>
-        <option value="iphone">iPhone 15 / 16（非 Pro，排除殼貼／零件機）</option>
-        <option value="rtx">RTX 4070 / 5070 顯示卡（排除整機／筆電／礦卡）</option>
-        <option value="sony_a7c2">Sony A7C II 單眼相機（排除單賣鏡頭／配件）</option>
+        <optgroup label="🛵 二手機車">
+          <option value="scooter_sport">熱門運動白牌機車（JET SL / DRG / MMBCU / 六代勁戰，排除改裝件／權利車）</option>
+          <option value="scooter_commuter">平價通勤代步機車（勁戰三～五代 / 迪爵 / Many / Gogoro，排除殺肉／零件）</option>
+        </optgroup>
+        <optgroup label="🚗 二手汽車">
+          <option value="car_popular">熱門二手汽車自售／實價（Altis / Focus / RAV4 / Mazda3 / CR-V，排除權利車／月付誘餌／鋁圈配件）</option>
+        </optgroup>
+        <optgroup label="💻 二手電腦零件">
+          <option value="rtx">RTX 4060 / 4070 / 5070 顯示卡（排除電競筆電／整機不拆／壞卡／礦卡）</option>
+          <option value="pc_cpu_mb">AMD / Intel 熱門處理器與半套（7800X3D / 9800X3D / i7，支援拆賣清單）</option>
+          <option value="pc_ram_ssd">DDR4 / DDR5 記憶體與 M.2 SSD（排除伺服器 ECC／筆電整機）</option>
+        </optgroup>
+        <optgroup label="🎮 電玩主機與 3C">
+          <option value="ps5">PS5 主機（非 Pro，排除遊戲片／手把／Pro）</option>
+          <option value="ps5_pro">PS5 Pro 主機</option>
+          <option value="switch_oled">Nintendo Switch OLED 主機</option>
+          <option value="iphone">iPhone 15 / 16（非 Pro，排除殼貼／零件機）</option>
+          <option value="sony_a7c2">Sony A7C II 單眼相機（排除單賣鏡頭／配件）</option>
+        </optgroup>
       </select>
       <button type="button" class="btn sm" id="btn-apply-preset">＋ 套用範本</button>
     </div>
@@ -890,6 +903,42 @@ let loginTimer = null, pollTimer = null;
 const CSRF = (document.querySelector('meta[name="csrf-token"]') || {}).content || '';
 
 const RULE_PRESETS = {
+  scooter_sport: {
+    name: '熱門運動白牌機車（JET SL / DRG / MMBCU / 六代戰）',
+    keywords: ['JET SL', 'JET SL+', 'JET SR', 'DRG', 'MMBCU', '曼巴', '勁戰六代', '六代勁戰', '六代戰', 'KRV', '水冷BWS', 'BWS125', 'ROMA GT'],
+    require: ['自售', '里程', '公里', 'km', '出廠', '年份', '過戶', '看車', '試車', '試騎', '車種', '車款'],
+    exclude: ['權利車', '報廢', '零件車', '殺肉', '待註銷', '重大事故', '泡水車', 'AB車', '已售出', '暫售', '已保留', 'sold'],
+    accessory_exclude: ['排氣管', '砲管', '避震', '避震器', '前叉', '卡鉗', '碟盤', '傳動', '車殼', '坐墊', '座墊', '輪框', '鍛框', '鋁圈', '尾燈', '大燈', '後照鏡', '襯套', '吊架', '拉桿', '土除', '車廂', '貨架'],
+    ignore_numbers: ['125', '155', '158', '180'],
+    bundle_words: ['辦到好', '過戶到好', '整車', '含運'],
+    price_near_keyword: true, near_distance: 80, reject_multi_item: false,
+    exclude_non_sale: true, require_taiwan_currency: true,
+    min_price: 38000, max_price: 78000
+  },
+  scooter_commuter: {
+    name: '平價代步二手機車（勁戰 / 迪爵 / Many / Gogoro）',
+    keywords: ['勁戰三代', '勁戰四代', '勁戰五代', 'Gogoro', 'GOGORO', '迪爵', '全新迪爵', 'Many', 'GP125', '大地名流', '活力125', 'GT 125', 'Like 125'],
+    require: ['自售', '里程', '公里', 'km', '出廠', '年份', '過戶', '看車', '代步', '一手', '車種', '車款'],
+    exclude: ['權利車', '報廢', '零件車', '殺肉', '待註銷', '重大事故', '泡水車', 'AB車', '已售出', '暫售', '已保留', 'sold'],
+    accessory_exclude: ['排氣管', '砲管', '避震', '避震器', '前叉', '卡鉗', '車殼', '車廂', '尾燈', '方向燈', '離合器', '碗公', '開閉盤', '整流器', '電池蓋'],
+    ignore_numbers: ['50', '110', '115', '125', '150'],
+    bundle_words: ['辦到好', '過戶到好', '整車', '含運'],
+    price_near_keyword: true, near_distance: 80, reject_multi_item: false,
+    exclude_non_sale: true, require_taiwan_currency: true,
+    min_price: 12000, max_price: 42000
+  },
+  car_popular: {
+    name: '熱門二手汽車（Altis / Focus / RAV4 / Mazda3 / CR-V）',
+    keywords: ['Altis', 'ALTIS', '阿提斯', 'Focus', 'FOCUS', 'RAV4', 'Mazda3', 'Mazda 3', '馬3', 'CR-V', 'CRV', 'Corolla Cross', 'Sentra', 'TIIDA'],
+    require: ['萬', '自售', '里程', '公里', 'km', '出廠', '年份', '原鈑件', '看車', '賞車'],
+    exclude: ['權利車', '流當', '待註銷', '報廢', '零件車', '材料車', '殺肉', '重大事故', '泡水車', '營業車', '黃復銀', '計程車', 'AB車', '已售出', '暫售', '已保留', 'sold'],
+    accessory_exclude: ['鋁圈', '輪框', '輪胎', '避震器', '避震', '卡鉗', '排氣管', '頭段', '尾段', '安卓機', '方向盤', '大燈', '尾燈', '保桿', '保險桿', '空力套件', '下巴', '尾翼', '行李架', '橫桿'],
+    ignore_numbers: ['1500', '1600', '1800'],
+    bundle_words: ['辦到好', '實車實價', '合售'],
+    price_near_keyword: true, near_distance: 100, reject_multi_item: false,
+    exclude_non_sale: true, require_taiwan_currency: true,
+    min_price: 80000, max_price: 480000
+  },
   ps5: {
     name: 'PS5 主機（非 Pro）',
     keywords: ['PS5', 'PlayStation 5', 'PlayStation5'],
@@ -908,7 +957,7 @@ const RULE_PRESETS = {
     require: ['Pro', '主機', '2TB', '7018'],
     exclude: ['故障機', '空盒', '已售出', '暫售', '已保留', 'sold'],
     accessory_exclude: ['遊戲片', '手把', '散熱器', '直立架', '外接光碟機', '保護殼'],
-    ignore_numbers: ['7018', '2000', '2024', '2025'],
+    ignore_numbers: ['7018', '2000'],
     bundle_words: ['合售', '整組', '全套', '打包', '一起帶', '含運'],
     price_near_keyword: true, near_distance: 60, reject_multi_item: true,
     exclude_non_sale: true, require_taiwan_currency: true,
@@ -920,7 +969,7 @@ const RULE_PRESETS = {
     require: ['OLED', '主機', '電力加強版'],
     exclude: ['Switch Lite', 'Lite', '故障', '空盒', '已售出', '暫售', '已保留', 'sold'],
     accessory_exclude: ['遊戲片', '卡帶', 'Joy-Con', 'Pro手把', '保護殼', '收納包', '健身環', '底座'],
-    ignore_numbers: ['2021', '2022', '2023', '2024', '2025', '64', '128', '256'],
+    ignore_numbers: ['64', '128', '256'],
     bundle_words: ['合售', '整組', '全套', '打包', '一起帶', '含運'],
     price_near_keyword: true, near_distance: 60, reject_multi_item: true,
     exclude_non_sale: true, require_taiwan_currency: true,
@@ -932,23 +981,47 @@ const RULE_PRESETS = {
     require: ['128G', '256G', '512G', '128GB', '256GB', '台灣公司貨', '電池健康度'],
     exclude: ['Pro', 'Pro Max', 'Plus', '零件機', '無法開機', 'ID鎖', '空盒', '已售出', '暫售', 'sold'],
     accessory_exclude: ['保護殼', '手機殼', '保護貼', '玻璃貼', '鏡頭貼', '充電頭', '充電線'],
-    ignore_numbers: ['128', '256', '512', '1024', '2023', '2024', '2025'],
+    ignore_numbers: ['128', '256', '512', '1024'],
     bundle_words: ['合售', '整組', '全套', '含運'],
     price_near_keyword: true, near_distance: 60, reject_multi_item: true,
     exclude_non_sale: true, require_taiwan_currency: true,
     min_price: 10000, max_price: 20000
   },
   rtx: {
-    name: 'RTX 4070 / 5070 顯示卡',
-    keywords: ['4070', '4070 Super', '4070 Ti', '5070', '5070 Ti'],
-    require: ['RTX', '顯卡', '顯示卡', '華碩', '微星', '技嘉', 'ASUS', 'MSI', 'Gigabyte'],
-    exclude: ['筆電', 'NB', '套裝機', '整機', '故障', '花屏', '空盒', '已售出', '暫售', 'sold'],
-    accessory_exclude: ['支架', '電源線', '轉接線', '水冷頭', '風扇'],
-    ignore_numbers: ['4070', '5070', '4080', '4090', '12', '16', '2024', '2025'],
-    bundle_words: ['合售', '整組', '含運'],
-    price_near_keyword: true, near_distance: 60, reject_multi_item: true,
+    name: 'RTX 4060 / 4070 / 5070 顯示卡',
+    keywords: ['RTX 4060', '4060 Ti', '4060Ti', 'RTX 4070', '4070 Super', '4070 Ti', '4070Ti', 'RTX 5070', '5070 Ti'],
+    require: ['RTX', 'GeForce', '顯卡', '顯示卡', '8G', '12G', '16G', '華碩', '微星', '技嘉', 'ASUS', 'MSI', 'GIGABYTE', 'ROG', 'TUF'],
+    exclude: ['整機出售不拆', '整機不拆', '不拆賣', '故障', '壞卡', '讀不到卡', '破圖', '花屏', '礦卡', '空盒', '已售出', '暫售', 'sold'],
+    accessory_exclude: ['電競筆電', '筆電', '筆記型電腦', 'Laptop', 'MacBook', '迷你電腦', 'Mini PC', '整機', '套裝機', '遊戲主機', '電腦主機', '支架', '電源線', '轉接線', '水冷頭', '水冷', '風扇', '電源供應器', '電供'],
+    ignore_numbers: ['3060', '3070', '3080', '4060', '4070', '4080', '4090', '5060', '5070', '12', '16'],
+    bundle_words: ['合售', '整組', '半套', '含運'],
+    price_near_keyword: true, near_distance: 70, reject_multi_item: false,
     exclude_non_sale: true, require_taiwan_currency: true,
-    min_price: 9000, max_price: 18500
+    min_price: 6500, max_price: 22000
+  },
+  pc_cpu_mb: {
+    name: 'AMD / Intel 處理器與半套（7800X3D / 9800X3D / i7）',
+    keywords: ['7800X3D', '9800X3D', '9900X3D', '9950X', '7500F', '9700X', 'i5-14600K', 'i7-14700', 'i7-14700K', 'B650'],
+    require: ['AMD', 'Ryzen', 'R5', 'R7', 'R9', 'Intel', 'INTEL', 'i5', 'i7', 'CPU', '處理器', '主機板', '主板', 'Tray', '盒裝', '半套'],
+    exclude: ['整機出售不拆', '整機不拆', '不拆賣', '故障', '歪針', '不開機', '壞', '空盒', '已售出', '暫售', 'sold'],
+    accessory_exclude: ['電競筆電', '筆電', '筆記型電腦', 'Laptop', 'MacBook', '迷你電腦', 'Mini PC', '遊戲電腦主機', '輕遊戲主機', '散熱器', '風扇', '水冷'],
+    ignore_numbers: ['7800', '9700', '9800', '9900', '9950', '14600', '14700', '650'],
+    bundle_words: ['合售', '半套', '整組', '一起帶', '含運'],
+    price_near_keyword: true, near_distance: 70, reject_multi_item: false,
+    exclude_non_sale: true, require_taiwan_currency: true,
+    min_price: 3000, max_price: 16500
+  },
+  pc_ram_ssd: {
+    name: 'DDR4 / DDR5 記憶體與 M.2 SSD',
+    keywords: ['DDR4', 'D4', 'DDR5', 'D5', 'SN850X', '980 PRO', '990 PRO', 'KC3000', 'T500', 'M.2 SSD', 'NVMe'],
+    require: ['16G', '32G', '64G', '16GB', '32GB', '64GB', '1TB', '2TB', '4TB', '記憶體', 'RAM', 'SSD', '固態硬碟'],
+    exclude: ['伺服器記憶體', 'ECC', 'RDIMM', '整機出售不拆', '不拆賣', '故障', '壞', '已售出', '暫售', 'sold'],
+    accessory_exclude: ['電競筆電', '筆電', '筆記型電腦', 'Laptop', 'MacBook', '迷你電腦', 'Mini PC', '輕遊戲主機', '遊戲電腦主機', '散熱片'],
+    ignore_numbers: ['2666', '3200', '4800', '5600', '6000', '6400', '512'],
+    bundle_words: ['合售', '一組', '兩條', '雙通道', '含運'],
+    price_near_keyword: true, near_distance: 70, reject_multi_item: false,
+    exclude_non_sale: true, require_taiwan_currency: true,
+    min_price: 900, max_price: 8500
   },
   sony_a7c2: {
     name: 'Sony A7C II 相機',

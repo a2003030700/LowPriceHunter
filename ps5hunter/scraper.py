@@ -255,7 +255,7 @@ _CARDS_JS = ("""
     const commerceLink = card.querySelector('a[href*="/commerce/listing/"], a[href*="product_id="]');
     const scope = commerceLink ? (commerceLink.closest('div') || commerceLink) : card;
     const scopeText = visibleText(scope);
-    const statusMatch = scopeText.match(/(已售出|缺貨|已下架|OUT OF STOCK|SOLD)/i);
+    const statusMatch = scopeText.match(/(已售出|保留中|已保留|暫售|缺貨|已下架|OUT OF STOCK|SOLD|PENDING)/i);
     if (statusMatch) listingStatus = statusMatch[1];
     for (const el of scope.querySelectorAll('del, s, span')) {
       const st = window.getComputedStyle(el);
@@ -269,7 +269,7 @@ _CARDS_JS = ("""
       for (const ln of lines) {
         if (!listingPrice && (/^(NT\$?|\$)[\d,]+/.test(ln) || ln === '免費')) {
           listingPrice = ln;
-        } else if (!listingTitle && !/^(已售出|缺貨|發訊息|傳送訊息)$/.test(ln) && ln.length >= 2) {
+        } else if (!listingTitle && !/^(已售出|保留中|已保留|暫售|待檢閱|缺貨|發訊息|傳送訊息|SOLD|PENDING)$/i.test(ln) && ln.length >= 2) {
           listingTitle = ln;
         }
       }
