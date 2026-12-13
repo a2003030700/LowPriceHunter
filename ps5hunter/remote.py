@@ -9,8 +9,8 @@ from dataclasses import dataclass
 
 from .sslutil import build_ssl_context
 
-_UA = "LowPriceHunter/1.6.0 (+https://github.com/a2003030700/LowPriceHunter)"
-_DISCORD_BOT_UA = "DiscordBot (https://github.com/a2003030700/LowPriceHunter, 1.6.0)"
+_UA = "LowPriceHunter/1.7.0 (+https://github.com/a2003030700/LowPriceHunter)"
+_DISCORD_BOT_UA = "DiscordBot (https://github.com/a2003030700/LowPriceHunter, 1.7.0)"
 
 
 def _open_url(req: urllib.request.Request, timeout: int):
